@@ -153,6 +153,10 @@ class JfException : System.Exception {
     JfException([string]$Message, [int]$StatusCode) : base($Message) { $this.StatusCode = $StatusCode }
 }
 
+class JfQuitException : System.Exception {
+    # Thrown to leave all menus at once ('q' in the numbered lists). Not an error.
+}
+
 function Initialize-JfState {
     <#
     .SYNOPSIS
@@ -174,6 +178,11 @@ function Initialize-JfState {
         Sym           = Get-JfSymbolSet -Ascii $false
         Run           = @{}
         TempDirs      = [System.Collections.Generic.List[string]]::new()
+        Nav           = [System.Collections.Generic.Stack[hashtable]]::new()
+        MpvPath       = $null
+        CaFile        = ''
+        FzfPath       = $null
+        FzfVersion    = $null
     }
 }
 
@@ -425,6 +434,34 @@ function ConvertFrom-JfEpisodeRange {
 #endregion
 
 #region Config -----------------------------------------------------------------------------
+
+function ConvertFrom-JfQuality {
+    <#
+    .SYNOPSIS
+        Parses -Quality into bits per second: '4M', '1500k' or '4000000'; 0 means the original.
+    #>
+    param([AllowEmptyString()][string]$Text)
+    $t = "$Text".Trim()
+    if (-not $t -or $t -eq 'original') { return 0L }
+    if ($t -notmatch '^(\d{1,12}(?:\.\d{1,3})?)([km]?)$') {
+        throw [JfException]::new("Invalid -Quality '$Text'. Use original, or a bitrate such as 4M or 1500k.")
+    }
+    $factor = @{ '' = 1; 'k' = 1000; 'm' = 1000000 }[$Matches[2].ToLowerInvariant()]
+    $bits = [long]([double]::Parse($Matches[1], [cultureinfo]::InvariantCulture) * $factor)
+    if ($bits -lt 100000) { throw [JfException]::new("-Quality $Text is too low to play. Did you mean $($Matches[1])M?") }
+    $bits
+}
+
+function Format-JfBitrate {
+    <#
+    .SYNOPSIS
+        Formats bits per second for display: '4 Mbit/s' or '900 kbit/s'.
+    #>
+    param([long]$Bitrate)
+    $culture = [cultureinfo]::InvariantCulture
+    if ($Bitrate -ge 1000000) { return ($Bitrate / 1000000.0).ToString('0.##', $culture) + ' Mbit/s' }
+    ($Bitrate / 1000.0).ToString('0', $culture) + ' kbit/s'
+}
 
 function Get-JfConfigPath {
     <#
@@ -1371,6 +1408,2850 @@ function Get-JfFzfVersion {
 
 #endregion
 
+#region Display formats --------------------------------------------------------------------
+
+function ConvertTo-JfPlainText {
+    <#
+    .SYNOPSIS
+        Makes server text safe for one terminal line: control characters (tabs, newlines, escape
+        codes) become spaces, so a title can neither break the fzf line format nor the terminal.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    [regex]::Replace("$Text", '[\x00-\x1f\x7f-\x9f]+', ' ').Trim()
+}
+
+function Format-JfDuration {
+    <#
+    .SYNOPSIS
+        Formats ticks as a rounded duration: '24m' or '1h 52m'. Returns '' when unknown.
+    #>
+    param([long]$Ticks)
+    if ($Ticks -le 0) { return '' }
+    $minutes = [int][math]::Round($Ticks / ($script:TicksPerSecond * 60), [MidpointRounding]::AwayFromZero)
+    if ($minutes -lt 1) { $minutes = 1 }
+    if ($minutes -lt 60) { return "${minutes}m" }
+    '{0}h {1}m' -f [int][math]::Floor($minutes / 60), ($minutes % 60)
+}
+
+function Format-JfPosition {
+    <#
+    .SYNOPSIS
+        Formats ticks as a position: 'mm:ss' or 'h:mm:ss'.
+    #>
+    param([long]$Ticks)
+    $total = [long][math]::Floor([math]::Max(0L, $Ticks) / $script:TicksPerSecond)
+    $hours = [long][math]::Floor($total / 3600)
+    $minutes = [long][math]::Floor(($total % 3600) / 60)
+    $seconds = $total % 60
+    if ($hours -gt 0) { return '{0}:{1:00}:{2:00}' -f $hours, $minutes, $seconds }
+    '{0:00}:{1:00}' -f $minutes, $seconds
+}
+
+function Get-JfWatchState {
+    <#
+    .SYNOPSIS
+        Summarizes UserData: State (Watched, InProgress, Unwatched), Position, RunTime, Percent.
+        Works for episodes and movies, and for series and seasons (partly watched = InProgress).
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $position = [long](Get-JfProp $Item 'UserData.PlaybackPositionTicks' -Default 0)
+    $runTime = [long](Get-JfProp $Item 'RunTimeTicks' -Default 0)
+    $percent = [double](Get-JfProp $Item 'UserData.PlayedPercentage' -Default 0)
+    if ($percent -le 0 -and $position -gt 0 -and $runTime -gt 0) { $percent = 100.0 * $position / $runTime }
+    $state = 'Unwatched'
+    # Rewatching is set by Get-JfFeed: watched before, and now partly watched again.
+    if ((Get-JfProp $Item 'UserData.Played' -Default $false) -and -not (Get-JfProp $Item 'Rewatching' -Default $false)) { $state = 'Watched' }
+    elseif ($position -gt 0 -or $percent -gt 0) { $state = 'InProgress' }
+    [pscustomobject]@{
+        State    = $state
+        Position = $position
+        RunTime  = $runTime
+        Percent  = [int][math]::Floor([math]::Min(100.0, $percent))   # 100.0: an int would round first
+    }
+}
+
+function Get-JfEpisodeCode {
+    <#
+    .SYNOPSIS
+        Returns 'S01E03', 'S01E03-E04' (double episode) or 'S01E??' (unknown number). Without a
+        season number (seasons that only have a name) it is just 'E03'.
+    #>
+    param([Parameter(Mandatory)][object]$Item, [int]$Width = 2)
+    $season = Get-JfProp $Item 'ParentIndexNumber'
+    $number = Get-JfProp $Item 'IndexNumber'
+    $last = Get-JfProp $Item 'IndexNumberEnd'
+    $code = if ($null -eq $season) { '' } else { 'S{0:00}' -f [int]$season }
+    if ($null -eq $number) {
+        if (-not $code) { return '' }
+        return $code + 'E' + ('?' * $Width)
+    }
+    $code += 'E' + "$number".PadLeft($Width, '0')
+    if ($null -ne $last -and [int]$last -gt [int]$number) { $code += '-E' + "$last".PadLeft($Width, '0') }
+    $code
+}
+
+function Get-JfEpisodeWidth {
+    <#
+    .SYNOPSIS
+        Digits to pad episode numbers to: 2, or more when a season goes past episode 99.
+    #>
+    param([AllowEmptyCollection()][object[]]$Items)
+    $max = 0
+    foreach ($item in $Items) {
+        foreach ($field in 'IndexNumber', 'IndexNumberEnd') {
+            $max = [math]::Max($max, [int](Get-JfProp $item $field -Default 0))
+        }
+    }
+    [math]::Max(2, "$max".Length)
+}
+
+function Get-JfItemTitle {
+    <#
+    .SYNOPSIS
+        Returns the plain title: 'Name (2023)' for series and movies, the season name ('Specials'
+        for season 0), or the episode title ('Episode 3' when it has none).
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $name = ConvertTo-JfPlainText (Get-JfProp $Item 'Name' -Default '')
+    $number = Get-JfProp $Item 'IndexNumber'
+    switch (Get-JfProp $Item 'Type' -Default '') {
+        'Episode' {
+            if ($name) { return $name }
+            return "Episode $number".Trim()
+        }
+        'Season' {
+            if ($number -eq 0 -and $null -ne $number) { return 'Specials' }
+            if ($name) { return $name }
+            return "Season $number".Trim()
+        }
+    }
+    if (-not $name) { $name = 'Untitled' }
+    $year = Get-JfProp $Item 'ProductionYear'
+    if ($year -and -not $name.EndsWith("($year)")) { return "$name ($year)" }
+    $name
+}
+
+function Format-JfCount {
+    <#
+    .SYNOPSIS
+        Returns '1 season' or '3 seasons'.
+    #>
+    param([int]$Count, [string]$Singular, [string]$Plural)
+    if ($Count -eq 1) { "1 $Singular" } else { "$Count $Plural" }
+}
+
+function Format-JfItemLabel {
+    <#
+    .SYNOPSIS
+        Builds the coloured one-line label for a series, season, episode or movie.
+    .DESCRIPTION
+        Watched items are dim, items in progress green, unwatched titles bold.
+        -WithSeries is for mixed lists: 'Show Name - S01E04 Episode Title | > 45%'.
+    #>
+    param(
+        [Parameter(Mandatory)][object]$Item,
+        [int]$EpisodeWidth = 2,
+        [switch]$WithSeries
+    )
+    $sym = $script:Jf.Sym
+    $dot = " $($sym.Dot) "
+    $watch = Get-JfWatchState $Item
+    $type = Get-JfProp $Item 'Type' -Default ''
+    $title = Get-JfItemTitle $Item
+    $duration = Format-JfDuration $watch.RunTime
+    $percent = "$($sym.Play) $([math]::Max(1, $watch.Percent))%"
+    $detail = ''
+
+    if ($type -in 'Series', 'Season') {
+        $children = [int](Get-JfProp $Item 'ChildCount' -Default 0)
+        $unwatched = [int](Get-JfProp $Item 'UserData.UnplayedItemCount' -Default 0)
+        $bits = @(
+            if ($children -gt 0) {
+                if ($type -eq 'Series') { Format-JfCount -Count $children -Singular 'season' -Plural 'seasons' }
+                else { Format-JfCount -Count $children -Singular 'ep' -Plural 'eps' }
+            }
+            $new = [int](Get-JfProp $Item 'NewEpisodeCount' -Default 0)
+            if ($new -gt 0) { Format-JfCount -Count $new -Singular 'new episode' -Plural 'new episodes' }
+            if ($watch.State -eq 'Watched') { $sym.Check }
+            elseif ($unwatched -gt 0) { "$unwatched unwatched" }
+        )
+        if ($bits) { $detail = $dot + ($bits -join $dot) }
+    }
+    elseif ($type -eq 'Episode') {
+        $code = Get-JfEpisodeCode $Item -Width $EpisodeWidth
+        if ($WithSeries) {
+            $series = ConvertTo-JfPlainText (Get-JfProp $Item 'SeriesName' -Default '')
+            $title = (@($code, $title) | Where-Object { $_ }) -join ' '
+            if ($series) { $title = "$series $($sym.Dash) $title" }
+            if ($watch.State -eq 'InProgress') { $detail = $dot + $percent }
+            elseif ($watch.State -eq 'Watched') { $detail = $dot + $sym.Check }
+        }
+        else {
+            $title = (@($code, $title) | Where-Object { $_ }) -join '  '
+            if ($watch.State -eq 'InProgress') {
+                $detail = " $dot$($sym.Play) $(Format-JfPosition $watch.Position)"
+                if ($watch.RunTime -gt 0) { $detail += " / $(Format-JfPosition $watch.RunTime)" }
+            }
+            else {
+                if ($duration) { $detail = " $dot$duration" }
+                if ($watch.State -eq 'Watched') { $detail += "  $($sym.Check)" }
+            }
+        }
+    }
+    else {
+        $bits = @(
+            if ($duration -and -not $WithSeries) { $duration }
+            if ($watch.State -eq 'InProgress') { $percent }
+            elseif ($watch.State -eq 'Watched') { $sym.Check }
+        )
+        if ($bits) { $detail = $dot + ($bits -join $dot) }
+    }
+
+    $s = $script:Jf.Style
+    switch ($watch.State) {
+        'Watched' { return "$($s.Dim)$title$detail$($s.Reset)" }
+        'InProgress' { return "$($s.Green)$title$detail$($s.Reset)" }
+    }
+    "$($s.Bold)$title$($s.Reset)$detail"
+}
+
+function Get-JfPreviewText {
+    <#
+    .SYNOPSIS
+        Builds the preview pane text: title, year, runtime, rating, genres, state, overview.
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $s = $script:Jf.Style
+    $sym = $script:Jf.Sym
+    $dot = " $($sym.Dot) "
+    $type = Get-JfProp $Item 'Type' -Default ''
+    $watch = Get-JfWatchState $Item
+    $lines = [System.Collections.Generic.List[string]]::new()
+
+    $title = Get-JfItemTitle $Item
+    if ($type -eq 'Episode') {
+        $series = ConvertTo-JfPlainText (Get-JfProp $Item 'SeriesName' -Default '')
+        if ($series) { $lines.Add("$($s.Dim)$series$($s.Reset)") }
+        $title = (@((Get-JfEpisodeCode $Item), $title) | Where-Object { $_ }) -join '  '
+    }
+    $lines.Add("$($s.Bold)$title$($s.Reset)")
+
+    $facts = @(
+        $year = Get-JfProp $Item 'ProductionYear'
+        if ($year -and $type -eq 'Episode') { "$year" }   # other titles already include it
+        Format-JfDuration $watch.RunTime
+        $rating = Get-JfProp $Item 'CommunityRating'
+        if ($rating) { 'rated ' + ([double]$rating).ToString('0.0', [cultureinfo]::InvariantCulture) }
+        ConvertTo-JfPlainText (Get-JfProp $Item 'OfficialRating' -Default '')
+    ) | Where-Object { $_ }
+    if ($facts) { $lines.Add($facts -join $dot) }
+    # No @() around Get-JfProp: it returns an array as one object, which @() would nest.
+    $genres = (Get-JfProp $Item 'Genres' -Default @()) | ForEach-Object { ConvertTo-JfPlainText $_ } | Where-Object { $_ }
+    if ($genres) { $lines.Add($genres -join ', ') }
+
+    if ($type -in 'Series', 'Season') {
+        $unwatched = [int](Get-JfProp $Item 'UserData.UnplayedItemCount' -Default 0)
+        $total = [int](Get-JfProp $Item 'RecursiveItemCount' -Default (Get-JfProp $Item 'ChildCount' -Default 0))
+        if ($watch.State -eq 'Watched') { $lines.Add("$($s.Green)$($sym.Check) all watched$($s.Reset)") }
+        elseif ($total -gt 0) { $lines.Add("$unwatched of $(Format-JfCount -Count $total -Singular 'episode' -Plural 'episodes') unwatched") }
+    }
+    elseif ($watch.State -eq 'Watched') { $lines.Add("$($s.Green)$($sym.Check) watched$($s.Reset)") }
+    elseif ($watch.State -eq 'InProgress') {
+        $text = "$($sym.Play) $(Format-JfPosition $watch.Position)"
+        if ($watch.RunTime -gt 0) { $text += " / $(Format-JfPosition $watch.RunTime) ($($watch.Percent)%)" }
+        $lines.Add("$($s.Green)$text$($s.Reset)")
+    }
+    else { $lines.Add('not watched') }
+
+    $overview = [string](Get-JfProp $Item 'Overview' -Default '')
+    $overview = $overview -replace '\r\n?', "`n" -replace '(?i)<br\s*/?>', "`n" -replace '<[^>]+>', ''
+    $paragraphs = $overview.Split("`n") | ForEach-Object { ConvertTo-JfPlainText $_ } | Where-Object { $_ }
+    foreach ($paragraph in $paragraphs) {
+        $lines.Add('')
+        $lines.Add($paragraph)
+    }
+    $lines -join "`n"
+}
+
+#endregion
+
+#region Picker (fzf, or numbered lists without it) -----------------------------------------
+
+function Initialize-JfPicker {
+    <#
+    .SYNOPSIS
+        Finds fzf once per run and shows an install hint when it is missing.
+    #>
+    $script:Jf.FzfPath = Find-JfTool -Name fzf
+    $script:Jf.FzfVersion = $null
+    if ($script:Jf.FzfPath) {
+        $script:Jf.FzfVersion = Get-JfFzfVersion -Path $script:Jf.FzfPath
+        return
+    }
+    Show-JfWarning 'fzf was not found, so jf uses numbered lists. For the full experience, install it with:'
+    foreach ($line in @(Get-JfInstallHint -Name fzf)) { Show-JfLine "  $line" }
+}
+
+function Get-JfFzfArgument {
+    <#
+    .SYNOPSIS
+        Builds the fzf command line for one menu, leaving out options the installed version lacks.
+    .DESCRIPTION
+        Input lines are '<index><TAB><label>'; --with-nth hides the index. The preview command
+        only prints a prepared file, so no PowerShell starts per preview. --with-shell pins the
+        shell: otherwise fzf would use $SHELL when it is set (Git Bash) and cmd when it is not.
+        The command must not contain quotes, because fzf escapes them in a way cmd cannot read.
+        So fzf runs inside the preview folder (no path to quote), and the file name uses {n},
+        the row's input index, which fzf inserts without quotes, unlike {1}.
+    #>
+    param(
+        [string]$Prompt,
+        [string]$Header,
+        [switch]$Multi,
+        [AllowNull()][string[]]$Expect,
+        [switch]$Preview,
+        [int]$StartIndex = 0,
+        [switch]$NoSort,
+        [switch]$Small,
+        [AllowNull()][version]$Version
+    )
+    if ($null -eq $Version) { $Version = [version]'0.0' }
+    '--ansi', '--reverse', '--border', '--cycle', '--delimiter=\t', '--with-nth=2..'
+    # '~' shrinks the menu to its contents.
+    if ($Small -and $Version -ge [version]'0.34') { '--height=~80%' } else { '--height=80%' }
+    "--prompt=$Prompt$(if ($Prompt.EndsWith('?')) { ' ' } else { '> ' })"
+    if ($Header) { "--header=$Header" }
+    if ($Multi) { '--multi' } else { '--no-multi' }
+    if ($NoSort) { '--no-sort' }
+    if ($script:Jf.Config.AsciiOnly) { '--no-unicode' }
+    if ($Expect) { '--expect=' + ($Expect -join ',') }
+    if ($StartIndex -gt 0 -and $Version -ge [version]'0.36') { "--bind=load:pos($($StartIndex + 1))" }
+    if ($Preview) {
+        $wrap = if ($Version -ge [version]'0.73') { 'wrap-word' } else { 'wrap' }
+        if ($IsWindows) { '--with-shell=cmd /s /c', '--preview=type {n}.txt' }
+        else { '--with-shell=sh -c', '--preview=cat {n}.txt' }
+        # Beside the list, or below it when that would leave the preview under 40 columns.
+        "--preview-window=right,45%,$wrap,<40(down,45%,$wrap)"
+        '--bind=?:toggle-preview'
+    }
+    foreach ($extra in $script:Jf.Config.FzfExtraArgs) { $extra }
+}
+
+function ConvertFrom-JfFzfOutput {
+    <#
+    .SYNOPSIS
+        Decodes fzf's output into @{ Key; Index[] }. With --expect the first line is the key that
+        was pressed ('' for Enter); every other line starts with the hidden item index.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][AllowEmptyString()][string[]]$Line, [switch]$HasExpect)
+    $rest = @($Line)
+    $key = ''
+    if ($HasExpect -and $rest.Count -gt 0) {
+        $key = $rest[0]
+        $rest = @($rest | Select-Object -Skip 1)
+    }
+    $index = @(foreach ($text in $rest) { if ($text -match '^(\d+)\t') { [int]$Matches[1] } })
+    [pscustomobject]@{ Key = $key; Index = $index }
+}
+
+function Invoke-JfFzf {
+    <#
+    .SYNOPSIS
+        Runs fzf on the given lines, inside -Folder if given; returns @{ ExitCode; Line }.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Line,
+        [Parameter(Mandatory)][string[]]$Argument,
+        [AllowEmptyString()][string]$Folder
+    )
+    if ($Folder) { Push-Location -LiteralPath $Folder }
+    try {
+        $output = @($Line | & $script:Jf.FzfPath @Argument)
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Line = $output }
+    }
+    finally {
+        if ($Folder) { Pop-Location }
+    }
+}
+
+function New-JfTempFolder {
+    <#
+    .SYNOPSIS
+        Creates a private temp folder that is deleted when jf ends; returns its path.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Internal helper for temp files that jf removes itself.')]
+    param()
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) "jf-cli-$([guid]::NewGuid().ToString('N'))"
+    if ($IsWindows) { $null = [System.IO.Directory]::CreateDirectory($dir) }
+    else { $null = [System.IO.Directory]::CreateDirectory($dir, [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute') }
+    $script:Jf.TempDirs.Add($dir)
+    $dir
+}
+
+function Save-JfPreview {
+    <#
+    .SYNOPSIS
+        Writes each item's preview text to '<index>.txt' in a new temp folder; returns the folder.
+    #>
+    param([Parameter(Mandatory)][object[]]$Items, [Parameter(Mandatory)][scriptblock]$Preview)
+    $dir = New-JfTempFolder
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        [System.IO.File]::WriteAllText([System.IO.Path]::Combine($dir, "$i.txt"), (& $Preview $Items[$i]))
+    }
+    $dir
+}
+
+function Select-JfItem {
+    <#
+    .SYNOPSIS
+        The one menu used everywhere: shows items in fzf (or a numbered list) and returns the pick.
+    .DESCRIPTION
+        Returns @{ Key; Index; Items }: the action key ('' for Enter), the index of the first
+        chosen item, and the chosen items. Returns $null for "back" (Esc, Ctrl+C or no match).
+        Picks are matched by a hidden index, never by text, because titles can repeat.
+    #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        [Parameter(Mandatory)][scriptblock]$Label,
+        [string]$Prompt = 'jf',
+        [string]$Header = '',
+        [switch]$Multi,
+        [AllowNull()][string[]]$Expect,
+        [AllowNull()][scriptblock]$Preview,
+        [int]$StartIndex = 0,
+        [switch]$NoSort,
+        # Only as tall as its contents, for short questions.
+        [switch]$Small
+    )
+    if ($Items.Count -eq 0) { return $null }
+    if (-not $script:Jf.FzfPath) {
+        return Select-JfItemByNumber -Items $Items -Label $Label -Prompt $Prompt -Multi:$Multi -StartIndex $StartIndex
+    }
+    $lines = for ($i = 0; $i -lt $Items.Count; $i++) { "$i`t$(& $Label $Items[$i])" }
+    $previewDir = ''
+    try {
+        # --with-shell (fzf 0.51) is needed to know which shell runs the preview command.
+        if ($Preview -and $script:Jf.FzfVersion -ge [version]'0.51') {
+            $previewDir = Save-JfPreview -Items $Items -Preview $Preview
+        }
+        $fzfArgs = @(Get-JfFzfArgument -Prompt $Prompt -Header $Header -Multi:$Multi -Expect $Expect `
+                -Preview:([bool]$previewDir) -StartIndex $StartIndex -NoSort:$NoSort -Small:$Small -Version $script:Jf.FzfVersion)
+        $result = Invoke-JfFzf -Line $lines -Argument $fzfArgs -Folder $previewDir
+    }
+    finally {
+        if ($previewDir) { Remove-Item -LiteralPath $previewDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if ($result.ExitCode -in 1, 130) { return $null }
+    if ($result.ExitCode -ne 0) {
+        throw [JfException]::new("fzf stopped with an error (exit code $($result.ExitCode)). If you changed FzfExtraArgs in the config or FZF_DEFAULT_OPTS, check those first.")
+    }
+    $picked = ConvertFrom-JfFzfOutput -Line $result.Line -HasExpect:([bool]$Expect)
+    if ($picked.Index.Count -eq 0) { return $null }
+    # fzf returns several picks in the order they were marked; list order is what people expect.
+    $order = @($picked.Index | Sort-Object)
+    [pscustomobject]@{
+        Key   = $picked.Key
+        Index = $order[0]
+        Items = @(foreach ($i in $order) { $Items[$i] })
+    }
+}
+
+function Confirm-JfChoice {
+    <#
+    .SYNOPSIS
+        Asks a two-way question in a small menu. The first option is the default; Esc means no.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Question,
+        [Parameter(Mandatory)][string]$Yes,
+        [Parameter(Mandatory)][string]$No,
+        [switch]$DefaultNo
+    )
+    $options = @([pscustomobject]@{ Text = $Yes; Answer = $true }, [pscustomobject]@{ Text = $No; Answer = $false })
+    if ($DefaultNo) { [array]::Reverse($options) }
+    $pick = Select-JfItem -Items $options -Label { param($option) $option.Text } -Prompt $Question -NoSort -Small
+    [bool]($pick -and $pick.Items[0].Answer)
+}
+
+function ConvertFrom-JfNumberList {
+    <#
+    .SYNOPSIS
+        Parses '3' or '1,4-6' into zero-based indexes. Returns nothing if any part is invalid.
+    #>
+    param([AllowEmptyString()][string]$Text, [int]$Count)
+    $picked = [System.Collections.Generic.List[int]]::new()
+    foreach ($part in "$Text".Split(',')) {
+        if ($part.Trim() -notmatch '^(\d{1,6})(?:\s*-\s*(\d{1,6}))?$') { return }
+        $first = [int]$Matches[1]
+        $last = if ($Matches.ContainsKey(2)) { [int]$Matches[2] } else { $first }
+        if ($first -lt 1 -or $last -gt $Count -or $last -lt $first) { return }
+        foreach ($n in $first..$last) { if (-not $picked.Contains($n - 1)) { $picked.Add($n - 1) } }
+    }
+    $picked
+}
+
+function Select-JfItemByNumber {
+    <#
+    .SYNOPSIS
+        Fallback picker without fzf: a numbered list, 20 per page. Same result as Select-JfItem.
+    #>
+    param(
+        [Parameter(Mandatory)][object[]]$Items,
+        [Parameter(Mandatory)][scriptblock]$Label,
+        [string]$Prompt = 'jf',
+        [switch]$Multi,
+        [int]$StartIndex = 0
+    )
+    $pageSize = 20
+    $pages = [int][math]::Ceiling($Items.Count / $pageSize)
+    $page = [int][math]::Floor($StartIndex / $pageSize)
+    $s = $script:Jf.Style
+    while ($true) {
+        Show-JfLine
+        $where = if ($pages -gt 1) { " (page $($page + 1) of $pages)" } else { '' }
+        Show-JfLine "$($s.Cyan)$Prompt$where$($s.Reset)"
+        $from = $page * $pageSize
+        $to = [math]::Min($from + $pageSize, $Items.Count) - 1
+        foreach ($i in $from..$to) {
+            $mark = if ($i -eq $StartIndex) { '>' } else { ' ' }
+            Show-JfLine ('{0}{1,4}) {2}' -f $mark, ($i + 1), (& $Label $Items[$i]))
+        }
+        $keys = @(
+            if ($Multi) { 'number(s), e.g. 1,4-6' } else { 'number' }
+            if ($pages -gt 1) { 'n/p page' }
+            'b back'
+            'q quit'
+        ) -join ', '
+        $answer = "$(Read-Host -Prompt "$keys [$($StartIndex + 1)]")".Trim()
+        if ($answer -eq 'b') { return $null }
+        if ($answer -eq 'q') { throw [JfQuitException]::new() }
+        if ($answer -in 'n', 'p') {
+            $step = if ($answer -eq 'n') { 1 } else { -1 }
+            $page = [math]::Clamp($page + $step, 0, $pages - 1)
+            continue
+        }
+        # @() goes around the whole 'if': assigning from an 'if' unwraps one-element arrays.
+        $picked = @(if ($answer) { ConvertFrom-JfNumberList -Text $answer -Count $Items.Count } else { $StartIndex })
+        if ($picked.Count -eq 0 -or ($picked.Count -gt 1 -and -not $Multi)) {
+            Show-JfWarning "'$answer' is not in the list."
+            continue
+        }
+        return [pscustomobject]@{
+            Key   = ''
+            Index = $picked[0]
+            Items = @(foreach ($i in $picked) { $Items[$i] })
+        }
+    }
+}
+
+#endregion
+
+#region Library queries --------------------------------------------------------------------
+
+function Get-JfLibrary {
+    <#
+    .SYNOPSIS
+        Returns the user's libraries that can hold series or movies (no music, books, photos...).
+    #>
+    $hidden = 'music', 'musicvideos', 'books', 'photos', 'homevideos', 'livetv', 'playlists', 'trailers'
+    $views = @((Invoke-JfApi -Path '/UserViews' -Query @{ userId = $script:Jf.UserId }).Items)
+    $views | Where-Object { (Get-JfProp $_ 'CollectionType' -Default 'mixed') -notin $hidden }
+}
+
+function Get-JfItemQuery {
+    <#
+    .SYNOPSIS
+        Common GET /Items query for series and movies. collapseBoxSetItems is off because the
+        server otherwise replaces movies with the collection (box set) they belong to.
+    #>
+    @{
+        userId              = $script:Jf.UserId
+        includeItemTypes    = 'Series', 'Movie'
+        recursive           = $true
+        collapseBoxSetItems = $false
+        enableImages        = $false
+        fields              = 'Overview', 'Genres', 'ChildCount', 'RecursiveItemCount'
+    }
+}
+
+function Get-JfSearchResult {
+    <#
+    .SYNOPSIS
+        Searches series and movies by name.
+    #>
+    param([Parameter(Mandatory)][string]$Term)
+    $query = Get-JfItemQuery
+    $query.searchTerm = $Term
+    $query.limit = 50
+    @((Invoke-JfApi -Path '/Items' -Query $query).Items)
+}
+
+function Get-JfLibraryItem {
+    <#
+    .SYNOPSIS
+        Returns every series and movie in a library, 500 at a time, showing progress.
+    #>
+    param([Parameter(Mandatory)][object]$Library)
+    $name = ConvertTo-JfPlainText (Get-JfProp $Library 'Name' -Default 'library')
+    $query = Get-JfItemQuery
+    $query.parentId = $Library.Id
+    $query.sortBy = 'SortName'
+    $query.sortOrder = 'Ascending'
+    $query.limit = 500
+    $loaded = 0
+    do {
+        $query.startIndex = $loaded
+        $page = Invoke-JfApi -Path '/Items' -Query $query
+        $items = @($page.Items)
+        $items
+        $loaded += $items.Count
+        $total = [int](Get-JfProp $page 'TotalRecordCount' -Default 0)
+        if ($loaded -lt $total) { Show-JfStatus "Loading $name$($script:Jf.Sym.Ellipsis) $loaded of $total" }
+    } while ($items.Count -gt 0 -and $loaded -lt $total)
+}
+
+function ConvertTo-JfSeasonOrder {
+    <#
+    .SYNOPSIS
+        Orders seasons: numbered ones as the server sent them, then seasons that only have a name
+        by its leading number. The server sorts those as text ('10 - ...' before '2 - ...').
+    #>
+    param([AllowEmptyCollection()][object[]]$Items)
+    $position = 0
+    $keyed = foreach ($item in $Items) {
+        $group = 0
+        $number = 0
+        if ($null -eq (Get-JfProp $item 'IndexNumber')) {
+            $group = 2
+            if ("$(Get-JfProp $item 'Name')" -match '^\s*(\d{1,6})\b') {
+                $group = 1
+                $number = [int]$Matches[1]
+            }
+        }
+        [pscustomobject]@{ Group = $group; Number = $number; Position = $position++; Item = $item }
+    }
+    $keyed | Sort-Object -Property Group, Number, Position | ForEach-Object { $_.Item }
+}
+
+function Get-JfSeason {
+    <#
+    .SYNOPSIS
+        Returns a series' seasons in viewing order. Specials are included when ShowSpecials is
+        on, or always with -All.
+    #>
+    param([Parameter(Mandatory)][string]$SeriesId, [switch]$All)
+    $seasons = @((Invoke-JfApi -Path "/Shows/$SeriesId/Seasons" -Query @{
+                userId       = $script:Jf.UserId
+                isMissing    = $false
+                enableImages = $false
+                fields       = 'Overview', 'ChildCount', 'RecursiveItemCount'
+            }).Items)
+    if (-not $All -and -not $script:Jf.Config.ShowSpecials) {
+        $seasons = @($seasons | Where-Object { (Get-JfProp $_ 'IndexNumber' -Default -1) -ne 0 })
+    }
+    ConvertTo-JfSeasonOrder $seasons
+}
+
+function Get-JfEpisode {
+    <#
+    .SYNOPSIS
+        Returns the episodes of one season, or of the whole series in order without -SeasonId.
+    #>
+    param([Parameter(Mandatory)][string]$SeriesId, [AllowEmptyString()][string]$SeasonId)
+    $episodes = @((Invoke-JfApi -Path "/Shows/$SeriesId/Episodes" -Query @{
+                userId       = $script:Jf.UserId
+                seasonId     = $SeasonId
+                isMissing    = $false
+                enableImages = $false
+                fields       = 'Overview'
+            }).Items)
+    if ($SeasonId) { return $episodes }
+    ConvertTo-JfEpisodeOrder $episodes
+}
+
+function ConvertTo-JfEpisodeOrder {
+    <#
+    .SYNOPSIS
+        Puts a whole-series list in viewing order when its seasons only have names. The server
+        sorts those as text, so the next episode after season '12 - ...' would be in '1 - ...'.
+    #>
+    param([AllowEmptyCollection()][object[]]$Items)
+    $unnumbered = @($Items | Where-Object { $null -eq (Get-JfProp $_ 'ParentIndexNumber') })
+    if ($unnumbered.Count -eq 0) { return $Items }
+    $groups = [ordered]@{}
+    foreach ($item in $Items) {
+        $key = [string](Get-JfProp $item 'SeasonId' -Default '')
+        if (-not $groups.Contains($key)) {
+            $groups[$key] = [pscustomobject]@{
+                Name        = Get-JfProp $item 'SeasonName' -Default ''
+                IndexNumber = Get-JfProp $item 'ParentIndexNumber'
+                Episodes    = [System.Collections.Generic.List[object]]::new()
+            }
+        }
+        $groups[$key].Episodes.Add($item)
+    }
+    foreach ($season in (ConvertTo-JfSeasonOrder @($groups.Values))) { $season.Episodes }
+}
+
+function Get-JfFeed {
+    <#
+    .SYNOPSIS
+        Returns one of the home lists: Continue (watching), NextUp or Latest (recently added).
+    #>
+    param([Parameter(Mandatory)][ValidateSet('Continue', 'NextUp', 'Latest')][string]$Kind)
+    $query = @{ userId = $script:Jf.UserId; limit = 30; enableImages = $false; fields = 'Overview', 'Genres', 'RecursiveItemCount' }
+    if ($Kind -eq 'NextUp') { return @((Invoke-JfApi -Path '/Shows/NextUp' -Query $query).Items) }
+    if ($Kind -eq 'Continue') {
+        $query.mediaTypes = 'Video'
+        foreach ($item in @((Invoke-JfApi -Path '/UserItems/Resume' -Query $query).Items)) {
+            # Something watched before keeps its watched mark while it is watched again. In this
+            # list what matters is where the user left off, so it is shown and resumed from there.
+            if ((Get-JfProp $item 'UserData.Played' -Default $false) -and (Get-JfProp $item 'UserData.PlaybackPositionTicks' -Default 0) -gt 0) {
+                $item | Add-Member -NotePropertyName Rewatching -NotePropertyValue $true
+            }
+            $item
+        }
+        return
+    }
+    # Without the types, newly added music albums can fill the whole list.
+    $query.includeItemTypes = 'Movie', 'Episode'
+    $query.groupItems = $true
+    foreach ($item in @(Invoke-JfApi -Path '/Items/Latest' -Query $query)) {
+        if (-not $item) { continue }
+        if ((Get-JfProp $item 'Type') -eq 'Series') {
+            # Here ChildCount is the number of new episodes, not of seasons.
+            $item | Add-Member -NotePropertyName NewEpisodeCount -NotePropertyValue ([int](Get-JfProp $item 'ChildCount' -Default 0)) -Force
+            $item | Add-Member -NotePropertyName ChildCount -NotePropertyValue 0 -Force
+        }
+        $item
+    }
+}
+
+function Select-JfEpisodeRange {
+    <#
+    .SYNOPSIS
+        Returns the episodes whose number falls in a range; a double episode counts for both.
+    #>
+    param([AllowEmptyCollection()][object[]]$Items, [Parameter(Mandatory)][object]$Range)
+    foreach ($item in $Items) {
+        $first = Get-JfProp $item 'IndexNumber'
+        if ($null -eq $first) { continue }
+        $last = [math]::Max([int]$first, [int](Get-JfProp $item 'IndexNumberEnd' -Default 0))
+        if ($last -ge $Range.Start -and [int]$first -le $Range.End) { $item }
+    }
+}
+
+function Get-JfNeighbour {
+    <#
+    .SYNOPSIS
+        Finds the episodes before and after one in a whole-series list: @{ Previous; Next }.
+    .DESCRIPTION
+        Specials are skipped, unless the current episode is one, or ShowSpecials is on and the
+        server placed them between regular episodes.
+    #>
+    param([AllowEmptyCollection()][object[]]$Items, [Parameter(Mandatory)][string]$Id, [bool]$ShowSpecials = $true)
+    $result = [pscustomobject]@{ Previous = $null; Next = $null }
+    $regular = @(for ($i = 0; $i -lt $Items.Count; $i++) { if ((Get-JfProp $Items[$i] 'ParentIndexNumber' -Default -1) -ne 0) { $i } })
+    $current = -1
+    for ($i = 0; $i -lt $Items.Count; $i++) { if ($Items[$i].Id -eq $Id) { $current = $i } }
+    if ($current -lt 0) { return $result }
+    $onSpecial = $current -notin $regular
+    $allowed = @(for ($i = 0; $i -lt $Items.Count; $i++) {
+            $inline = $regular.Count -gt 0 -and $i -gt $regular[0] -and $i -lt $regular[-1]
+            if ($onSpecial -or $i -in $regular -or ($ShowSpecials -and $inline)) { $i }
+        })
+    $at = $allowed.IndexOf($current)
+    if ($at -gt 0) { $result.Previous = $Items[$allowed[$at - 1]] }
+    if ($at -lt $allowed.Count - 1) { $result.Next = $Items[$allowed[$at + 1]] }
+    $result
+}
+
+#endregion
+
+#region Playback ---------------------------------------------------------------------------
+
+function Get-JfItem {
+    <#
+    .SYNOPSIS
+        Returns one item with up-to-date UserData (it may have been watched on another device).
+    #>
+    param([Parameter(Mandatory)][string]$Id)
+    Invoke-JfApi -Path "/Items/$Id" -Query @{ userId = $script:Jf.UserId }
+}
+
+function Get-JfResumeDecision {
+    <#
+    .SYNOPSIS
+        Decides how to start: 'Start' (from 0), 'Resume' or 'Ask'.
+    #>
+    param(
+        [long]$Position,
+        [bool]$Played,
+        [ValidateSet('Ask', 'Always', 'Never')][string]$Mode = 'Ask',
+        [switch]$FromStart
+    )
+    if ($FromStart -or $Played -or $Position -le 0 -or $Mode -eq 'Never') { return 'Start' }
+    if ($Mode -eq 'Always') { return 'Resume' }
+    'Ask'
+}
+
+function Read-JfStartPosition {
+    <#
+    .SYNOPSIS
+        Returns the position (ticks) to start an item from, asking when ResumeMode is Ask.
+        Returns $null when the user cancels.
+    #>
+    param([Parameter(Mandatory)][object]$Item, [switch]$FromStart)
+    $position = [long](Get-JfProp $Item 'UserData.PlaybackPositionTicks' -Default 0)
+    $played = (Get-JfWatchState $Item).State -eq 'Watched'
+    switch (Get-JfResumeDecision -Position $position -Played $played -Mode $script:Jf.Run.ResumeMode -FromStart:$FromStart) {
+        'Start' { return 0L }
+        'Resume' { return $position }
+    }
+    $options = @(
+        [pscustomobject]@{ Text = "Resume from $(Format-JfPosition $position)"; Ticks = $position }
+        [pscustomobject]@{ Text = 'Start from the beginning'; Ticks = 0L }
+    )
+    $pick = Select-JfItem -Items $options -Label { param($option) $option.Text } -Prompt (Get-JfItemTitle $Item) `
+        -Header "enter play $($script:Jf.Sym.Dot) esc cancel" -NoSort -Small
+    if (-not $pick) { return $null }
+    $pick.Items[0].Ticks
+}
+
+function Format-JfSize {
+    <#
+    .SYNOPSIS
+        Formats a file size: '4.2 GB', '350 MB' or '12 KB'. Returns '' when unknown.
+    #>
+    param([long]$Bytes)
+    if ($Bytes -le 0) { return '' }
+    $culture = [cultureinfo]::InvariantCulture
+    if ($Bytes -ge 1GB) { return ($Bytes / 1GB).ToString('0.0', $culture) + ' GB' }
+    if ($Bytes -ge 1MB) { return ($Bytes / 1MB).ToString('0', $culture) + ' MB' }
+    [math]::Ceiling($Bytes / 1KB).ToString('0', $culture) + ' KB'
+}
+
+function Get-JfResolution {
+    <#
+    .SYNOPSIS
+        Names a video resolution ('1080p', '4K'). Uses width too: wide films have fewer lines.
+    #>
+    param([int]$Width, [int]$Height)
+    if ($Width -ge 3200 -or $Height -ge 1800) { return '4K' }
+    if ($Width -ge 2400 -or $Height -ge 1300) { return '1440p' }
+    if ($Width -ge 1800 -or $Height -ge 1000) { return '1080p' }
+    if ($Width -ge 1200 -or $Height -ge 700) { return '720p' }
+    if ($Height -gt 0) { return "${Height}p" }
+    ''
+}
+
+function Format-JfSourceLabel {
+    <#
+    .SYNOPSIS
+        Labels one version of an item: 'Name | 1080p | mkv | 4.2 GB'.
+    #>
+    param([Parameter(Mandatory)][object]$Source)
+    $video = @(Get-JfStream -Source $Source -Type 'Video') | Select-Object -First 1
+    $bits = @(
+        ConvertTo-JfPlainText (Get-JfProp $Source 'Name' -Default 'Version')
+        Get-JfResolution -Width (Get-JfProp $video 'Width' -Default 0) -Height (Get-JfProp $video 'Height' -Default 0)
+        ConvertTo-JfPlainText (Get-JfProp $Source 'Container' -Default '')
+        Format-JfSize (Get-JfProp $Source 'Size' -Default 0)
+    ) | Where-Object { $_ }
+    $bits -join " $($script:Jf.Sym.Dot) "
+}
+
+function Get-JfStream {
+    <#
+    .SYNOPSIS
+        Returns the media streams of one type (Video, Audio, Subtitle) in file order.
+    #>
+    param([AllowNull()][object]$Source, [Parameter(Mandatory)][string]$Type)
+    (Get-JfProp $Source 'MediaStreams' -Default @()) |
+        Where-Object { (Get-JfProp $_ 'Type') -eq $Type } |
+        Sort-Object -Property { [int](Get-JfProp $_ 'Index' -Default 0) }
+}
+
+function Get-JfPlaybackInfo {
+    <#
+    .SYNOPSIS
+        Asks the server how to play an item. Returns @{ Source; PlaySessionId }, letting the user
+        choose when there are several versions; $null when they cancel.
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $info = Invoke-JfApi -Method POST -Path "/Items/$($Item.Id)/PlaybackInfo" -Query @{ userId = $script:Jf.UserId } -Body @{}
+    $problem = Get-JfProp $info 'ErrorCode'
+    if ($problem) { throw [JfException]::new("The server cannot play '$(Get-JfItemTitle $Item)': $problem.") }
+    $sources = @((Get-JfProp $info 'MediaSources' -Default @()) | Where-Object { $_ })
+    if ($sources.Count -eq 0) { throw [JfException]::new("'$(Get-JfItemTitle $Item)' has no playable file on the server.") }
+    $source = $sources[0]
+    if ($sources.Count -gt 1) {
+        $pick = Select-JfItem -Items $sources -Label { param($version) Format-JfSourceLabel $version } `
+            -Prompt 'Version' -Header "enter play $($script:Jf.Sym.Dot) esc cancel" -NoSort -Small
+        if (-not $pick) { return $null }
+        $source = $pick.Items[0]
+    }
+    $bitrate = [long](Get-JfProp $script:Jf.Run 'Bitrate' -Default 0)
+    if ($bitrate -gt 0) { return Get-JfTranscode -Item $Item -Source $source -Bitrate $bitrate }
+    [pscustomobject]@{
+        Source        = $source
+        PlaySessionId = [string](Get-JfProp $info 'PlaySessionId' -Default '')
+        PlayMethod    = 'DirectPlay'
+        Url           = Get-JfStreamUrl -ItemId $Item.Id -Source $source
+        Subtitles     = @(Get-JfSubtitleArgument -ItemId $Item.Id -Source $source)
+    }
+}
+
+function Get-JfTranscode {
+    <#
+    .SYNOPSIS
+        Asks the server for a stream limited to a bitrate (HLS, H.264 and AAC).
+    .DESCRIPTION
+        Such a stream has one audio track, so the language is chosen here instead of in mpv. Text
+        subtitles are loaded as separate files. Picture subtitles cannot be, so the chosen one is
+        drawn into the video by the server.
+    #>
+    param([Parameter(Mandatory)][object]$Item, [Parameter(Mandatory)][object]$Source, [Parameter(Mandatory)][long]$Bitrate)
+    $audio = @(Get-JfStream -Source $Source -Type 'Audio')
+    $at = Get-JfLanguageMatch -Track $audio -Language $script:Jf.Config.AudioLanguages
+    $audioIndex = if ($at -ge 0) { $audio[$at].Index } else { Get-JfProp $Source 'DefaultAudioStreamIndex' }
+
+    $subtitles = @(Get-JfStream -Source $Source -Type 'Subtitle')
+    $wanted = $null
+    if ("$($script:Jf.Config.SubtitleLanguages)".Trim()) {
+        $at = Get-JfLanguageMatch -Track $subtitles -Language $script:Jf.Config.SubtitleLanguages
+        if ($at -ge 0) { $wanted = $subtitles[$at] }
+    }
+    else {
+        $default = Get-JfProp $Source 'DefaultSubtitleStreamIndex' -Default -1
+        $wanted = $subtitles | Where-Object { $_.Index -eq $default } | Select-Object -First 1
+    }
+    $burnIn = $wanted -and -not (Get-JfProp $wanted 'IsTextSubtitleStream' -Default $true)
+
+    $formats = @('srt', 'ass', 'ssa', 'vtt' | ForEach-Object { @{ Format = $_; Method = 'External' } })
+    $body = @{
+        UserId              = $script:Jf.UserId
+        MediaSourceId       = $Source.Id
+        MaxStreamingBitrate = $Bitrate
+        SubtitleStreamIndex = if ($burnIn) { $wanted.Index } else { -1 }
+        EnableDirectPlay    = $false
+        EnableDirectStream  = $false
+        DeviceProfile       = @{
+            TranscodingProfiles = @(@{ Type = 'Video'; Context = 'Streaming'; Protocol = 'hls'; Container = 'ts'; VideoCodec = 'h264'; AudioCodec = 'aac' })
+            SubtitleProfiles    = $formats
+        }
+    }
+    if ($null -ne $audioIndex) { $body.AudioStreamIndex = $audioIndex }
+    $info = Invoke-JfApi -Method POST -Path "/Items/$($Item.Id)/PlaybackInfo" -Query @{ userId = $script:Jf.UserId } -Body $body
+    $sources = @((Get-JfProp $info 'MediaSources' -Default @()) | Where-Object { $_ })
+    $offered = @($sources | Where-Object { $_.Id -eq $Source.Id }) + $sources | Select-Object -First 1
+    $url = [string](Get-JfProp $offered 'TranscodingUrl' -Default '')
+    if (-not $url) {
+        throw [JfException]::new('The server did not offer a converted stream. Your account may not be allowed to transcode video. Without -Quality, jf plays the original file.')
+    }
+    $playback = [pscustomobject]@{
+        Source        = $offered
+        PlaySessionId = [string](Get-JfProp $info 'PlaySessionId' -Default '')
+        PlayMethod    = 'Transcode'
+        Url           = Get-JfUrl -BaseUrl $script:Jf.ServerUrl -Path (Remove-JfUrlToken $url)
+        Subtitles     = @()
+    }
+    $selected = if ($wanted -and -not $burnIn) { $wanted.Index } else { -1 }
+    $playback.Subtitles = @(Get-JfTranscodeSubtitle -ItemId $Item.Id -Source $offered -Selected $selected)
+    $playback
+}
+
+function Stop-JfTranscode {
+    <#
+    .SYNOPSIS
+        Tells the server to stop converting; otherwise it goes on for a while after playback.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only ends the conversion that this playback started.')]
+    param([Parameter(Mandatory)][string]$PlaySessionId)
+    try {
+        $null = Invoke-JfApi -Method DELETE -Path '/Videos/ActiveEncodings' -NoReauth -TimeoutSec 5 `
+            -Query @{ deviceId = $script:Jf.DeviceId; playSessionId = $PlaySessionId }
+    }
+    catch { Show-JfTrace "  could not stop the conversion: $($_.Exception.Message)" }
+}
+
+function Remove-JfUrlToken {
+    <#
+    .SYNOPSIS
+        Removes the access token the server puts in some addresses; jf sends it as a header.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only returns a changed string.')]
+    param([AllowEmptyString()][string]$Url)
+    [regex]::Replace([regex]::Replace($Url, '(?i)(?<=[?&])api_?key=[^&]*(&|$)', ''), '[?&]$', '')
+}
+
+function ConvertTo-JfLanguageCode {
+    <#
+    .SYNOPSIS
+        Normalizes a language code so 'hu', 'hun' and 'hu-HU' compare equal (also 'ger' and 'deu').
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Code)
+    $c = ("$Code".Trim().ToLowerInvariant() -split '[-_]')[0]
+    if ($c.Length -eq 2) {
+        try { $c = [cultureinfo]::GetCultureInfo($c).ThreeLetterISOLanguageName }
+        catch [System.Globalization.CultureNotFoundException] { return $c }
+    }
+    # Languages with two three-letter codes: the older "bibliographic" one, then the current one.
+    $current = @{
+        alb = 'sqi'; arm = 'hye'; baq = 'eus'; bur = 'mya'; chi = 'zho'; cze = 'ces'; dut = 'nld'
+        fre = 'fra'; geo = 'kat'; ger = 'deu'; gre = 'ell'; ice = 'isl'; mac = 'mkd'; may = 'msa'
+        per = 'fas'; rum = 'ron'; slo = 'slk'; tib = 'bod'; wel = 'cym'
+    }
+    if ($current.ContainsKey($c)) { return $current[$c] }
+    $c
+}
+
+function Get-JfSubtitleUrl {
+    <#
+    .SYNOPSIS
+        Returns the URL of an external subtitle stream, or '' for formats the server cannot send.
+    #>
+    param([Parameter(Mandatory)][string]$ItemId, [Parameter(Mandatory)][object]$Source, [Parameter(Mandatory)][object]$Stream)
+    $delivery = [string](Get-JfProp $Stream 'DeliveryUrl' -Default '')
+    if ($delivery) {
+        if ($delivery -match '^https?://') { return $delivery }
+        $delivery = Remove-JfUrlToken $delivery
+        return Get-JfUrl -BaseUrl $script:Jf.ServerUrl -Path $delivery
+    }
+    $extension = switch (Get-JfProp $Stream 'Codec' -Default '') {
+        { $_ -in 'subrip', 'srt' } { 'srt' }
+        'ass' { 'ass' }
+        'ssa' { 'ssa' }
+        { $_ -in 'webvtt', 'vtt' } { 'vtt' }
+        default { '' }
+    }
+    if (-not $extension) { return '' }
+    Get-JfUrl -BaseUrl $script:Jf.ServerUrl -Path "/Videos/$ItemId/$($Source.Id)/Subtitles/$($Stream.Index)/0/Stream.$extension"
+}
+
+function ConvertTo-JfEdlValue {
+    <#
+    .SYNOPSIS
+        Escapes text for an mpv EDL URL as '%<byte count>%<text>'.
+    #>
+    param([AllowEmptyString()][string]$Text)
+    '%{0}%{1}' -f [System.Text.Encoding]::UTF8.GetByteCount($Text), $Text
+}
+
+function Get-JfLanguageMatch {
+    <#
+    .SYNOPSIS
+        Returns the position of the best track for a list of languages ('jpn,eng'), or -1.
+    #>
+    param([AllowEmptyCollection()][object[]]$Track, [AllowEmptyString()][string]$Language)
+    foreach ($wanted in @($Language.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+        $code = ConvertTo-JfLanguageCode $wanted
+        $matching = @(for ($i = 0; $i -lt $Track.Count; $i++) {
+                if ((ConvertTo-JfLanguageCode (Get-JfProp $Track[$i] 'Language' -Default '')) -eq $code) { $i }
+            })
+        if ($matching.Count -eq 0) { continue }
+        # A forced track only covers foreign dialogue, so take a full one when there is one.
+        $full = @($matching | Where-Object { -not (Get-JfProp $Track[$_] 'IsForced' -Default $false) })
+        if ($full.Count -gt 0) { return $full[0] }
+        return $matching[0]
+    }
+    -1
+}
+
+function Get-JfSubtitleFile {
+    <#
+    .SYNOPSIS
+        Returns the mpv option that loads one subtitle file, or nothing if it cannot be loaded.
+    .DESCRIPTION
+        The file is wrapped in a small EDL, which is how mpv accepts a language and a title for
+        it; otherwise every one of them would be listed as 'Stream.srt'.
+    #>
+    param([Parameter(Mandatory)][string]$ItemId, [Parameter(Mandatory)][object]$Source, [Parameter(Mandatory)][object]$Stream)
+    $url = Get-JfSubtitleUrl -ItemId $ItemId -Source $Source -Stream $Stream
+    if (-not $url) {
+        Show-JfTrace "Skipping subtitle $($Stream.Index): format '$(Get-JfProp $Stream 'Codec')' is not supported"
+        return
+    }
+    $title = ConvertTo-JfPlainText (Get-JfProp $Stream 'DisplayTitle' -Default (Get-JfProp $Stream 'Title' -Default 'External'))
+    $meta = '!track_meta,title=' + (ConvertTo-JfEdlValue $title)
+    $language = [string](Get-JfProp $Stream 'Language' -Default '')
+    if ($language) { $meta += ',lang=' + (ConvertTo-JfEdlValue $language) }
+    "--sub-files-append=edl://!no_clip;$meta;$(ConvertTo-JfEdlValue $url)"
+}
+
+function Get-JfTranscodeSubtitle {
+    <#
+    .SYNOPSIS
+        Builds the mpv options for the subtitles of a converted stream. All of them are separate
+        files there, so jf has to say which one to show: -Selected (a stream index, -1 for none).
+    #>
+    param([Parameter(Mandatory)][string]$ItemId, [Parameter(Mandatory)][object]$Source, [int]$Selected = -1)
+    $count = 0
+    $show = 'no'
+    foreach ($stream in @(Get-JfStream -Source $Source -Type 'Subtitle')) {
+        if ((Get-JfProp $stream 'DeliveryMethod') -ne 'External') { continue }
+        $file = Get-JfSubtitleFile -ItemId $ItemId -Source $Source -Stream $stream
+        if (-not $file) { continue }
+        $file
+        $count++
+        if ($stream.Index -eq $Selected) { $show = "$count" }
+    }
+    "--sid=$show"
+}
+
+function Get-JfSubtitleArgument {
+    <#
+    .SYNOPSIS
+        Builds the mpv options for external subtitles and for SubtitleLanguages.
+    .DESCRIPTION
+        mpv always prefers an external subtitle over the embedded ones, whatever --slang says. So
+        when there are external files and a preference, jf chooses the track itself with --sid.
+        mpv numbers the embedded subtitles first, then the external files in the order given.
+    #>
+    param([Parameter(Mandatory)][string]$ItemId, [Parameter(Mandatory)][object]$Source)
+    $all = @(Get-JfStream -Source $Source -Type 'Subtitle')
+    $tracks = [System.Collections.Generic.List[object]]::new()
+    foreach ($stream in $all) { if (-not (Get-JfProp $stream 'IsExternal' -Default $false)) { $tracks.Add($stream) } }
+    $external = 0
+    foreach ($stream in $all) {
+        if (-not (Get-JfProp $stream 'IsExternal' -Default $false)) { continue }
+        $file = Get-JfSubtitleFile -ItemId $ItemId -Source $Source -Stream $stream
+        if (-not $file) { continue }
+        $file
+        $tracks.Add($stream)
+        $external++
+    }
+    $wanted = @("$($script:Jf.Config.SubtitleLanguages)".Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($wanted.Count -eq 0) { return }
+    "--slang=$($wanted -join ',')"
+    if ($external -eq 0) { return }
+    # Without a match, show nothing rather than an external file in an unwanted language.
+    $at = Get-JfLanguageMatch -Track $tracks.ToArray() -Language ($wanted -join ',')
+    if ($at -ge 0) { "--sid=$($at + 1)" } else { '--sid=no' }
+}
+
+function Get-JfCaFile {
+    <#
+    .SYNOPSIS
+        Windows only: writes the certificate authorities Windows trusts to a PEM file for mpv.
+    .DESCRIPTION
+        mpv does not check TLS certificates unless told to, and its Windows builds have no list of
+        trusted authorities, so --tls-verify=yes alone rejects every server. jf sends the access
+        token through mpv, so the check matters. The file only holds public certificates; it is
+        written once per run and deleted at the end.
+    #>
+    if ($script:Jf.CaFile) { return $script:Jf.CaFile }
+    $seen = [System.Collections.Generic.HashSet[string]]::new()
+    $pem = [System.Text.StringBuilder]::new()
+    foreach ($location in 'CurrentUser', 'LocalMachine') {
+        foreach ($name in 'Root', 'CA') {
+            $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($name, $location)
+            try {
+                $store.Open('ReadOnly')
+                foreach ($certificate in $store.Certificates) {
+                    if ($seen.Add($certificate.Thumbprint)) { $null = $pem.Append($certificate.ExportCertificatePem()).Append("`n") }
+                }
+            }
+            finally { $store.Dispose() }
+        }
+    }
+    $file = Join-Path (New-JfTempFolder) 'ca.pem'
+    [System.IO.File]::WriteAllText($file, $pem.ToString())
+    $script:Jf.CaFile = $file
+    $file
+}
+
+function Get-JfMediaTitle {
+    <#
+    .SYNOPSIS
+        Returns the title for mpv's window: 'Show - S01E03 - Title' or 'Movie (2019)'.
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $title = Get-JfItemTitle $Item
+    if ((Get-JfProp $Item 'Type') -ne 'Episode') { return $title }
+    $series = ConvertTo-JfPlainText (Get-JfProp $Item 'SeriesName' -Default '')
+    (@($series, (Get-JfEpisodeCode $Item), $title) | Where-Object { $_ }) -join " $($script:Jf.Sym.Dash) "
+}
+
+function Get-JfShortTitle {
+    <#
+    .SYNOPSIS
+        Returns 'S01E03 - Title' for an episode, or the plain title for anything else.
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $title = Get-JfItemTitle $Item
+    if ((Get-JfProp $Item 'Type') -ne 'Episode') { return $title }
+    (@((Get-JfEpisodeCode $Item), $title) | Where-Object { $_ }) -join " $($script:Jf.Sym.Dash) "
+}
+
+function Get-JfStreamUrl {
+    <#
+    .SYNOPSIS
+        Returns the URL that serves the original file. It never contains the token.
+    #>
+    param([Parameter(Mandatory)][string]$ItemId, [Parameter(Mandatory)][object]$Source)
+    Get-JfUrl -BaseUrl $script:Jf.ServerUrl -Path "/Videos/$ItemId/stream" -Query ([ordered]@{ static = $true; mediaSourceId = $Source.Id })
+}
+
+function Get-JfMpvArgument {
+    <#
+    .SYNOPSIS
+        Builds mpv's arguments, one array element per argument (no quoting needed).
+    #>
+    param(
+        [Parameter(Mandatory)][object]$Item,
+        # From Get-JfPlaybackInfo: the stream's Url and the options for its Subtitles.
+        [Parameter(Mandatory)][object]$Playback,
+        [long]$StartTicks = 0,
+        [AllowEmptyString()][string]$IpcPath,
+        [AllowEmptyString()][string]$LogFile
+    )
+    "--force-media-title=$(Get-JfMediaTitle $Item)"
+    if ($StartTicks -gt 0) {
+        '--start=' + ($StartTicks / [double]$script:TicksPerSecond).ToString('0.###', [cultureinfo]::InvariantCulture)
+    }
+    # -append adds one header without splitting on commas. The token stays out of the URL.
+    "--http-header-fields-append=Authorization: MediaBrowser Token=`"$([uri]::EscapeDataString($script:Jf.Token))`""
+    if ($IpcPath) { "--input-ipc-server=$IpcPath" }
+    if ($script:Jf.Config.AudioLanguages) { "--alang=$($script:Jf.Config.AudioLanguages -replace '\s', '')" }
+    $Playback.Subtitles
+    # Jellyfin owns resume points, so mpv neither saves nor uses its own (Shift+Q in mpv).
+    '--save-position-on-quit=no', '--resume-playback=no'
+    '--keep-open=no', '--idle=no', '--ytdl=no', '--terminal=no'
+    if ($script:Jf.Insecure) { '--tls-verify=no' }
+    elseif ($script:Jf.ServerUrl -like 'https:*') {
+        '--tls-verify=yes'
+        if ($IsWindows) { "--tls-ca-file=$(Get-JfCaFile)" }
+    }
+    if ($LogFile) { "--log-file=$LogFile" }
+    foreach ($extra in $script:Jf.Config.MpvExtraArgs) { $extra }
+    '--', $Playback.Url
+}
+
+function Get-JfIpcPath {
+    <#
+    .SYNOPSIS
+        Returns a new, unguessable address for mpv's control channel.
+    #>
+    $name = "jf-cli-$([guid]::NewGuid().ToString('N'))"
+    if ($IsWindows) { return "\\.\pipe\$name" }
+    Join-Path ([System.IO.Path]::GetTempPath()) "$name.sock"
+}
+
+function Get-JfMpvPath {
+    <#
+    .SYNOPSIS
+        Finds mpv once per run; explains how to install it when it is missing.
+    #>
+    if (-not $script:Jf.MpvPath) {
+        $script:Jf.MpvPath = Find-JfTool -Name mpv -Override $script:Jf.Config.MpvPath
+        if (-not $script:Jf.MpvPath) {
+            throw [JfException]::new("mpv was not found. Install it with: $(@(Get-JfInstallHint -Name mpv) -join ', then ')")
+        }
+        Show-JfTrace "mpv: $($script:Jf.MpvPath)"
+    }
+    $script:Jf.MpvPath
+}
+
+function Start-JfMpv {
+    <#
+    .SYNOPSIS
+        Starts mpv and returns its process. ArgumentList quotes each argument correctly;
+        Start-Process -ArgumentList would break titles with spaces and quotes.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Internal helper that starts the player the user just asked for; -WhatIf has no use here.')]
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string[]]$Argument)
+    $info = [System.Diagnostics.ProcessStartInfo]::new($Path)
+    $info.UseShellExecute = $false
+    foreach ($a in $Argument) { $info.ArgumentList.Add($a) }
+    Show-JfTrace "mpv $($Argument -join ' ')"
+    try { [System.Diagnostics.Process]::Start($info) }
+    catch { throw [JfException]::new("mpv could not be started ($Path): $($_.Exception.InnerException.Message)") }
+}
+
+function Stop-JfMpv {
+    <#
+    .SYNOPSIS
+        Closes the mpv that jf started; ends it if it does not close within 3 seconds.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Internal helper that only stops the player jf itself started.')]
+    param([Parameter(Mandatory)][System.Diagnostics.Process]$Process)
+    if ($Process.HasExited) { return }
+    if ($Process.CloseMainWindow() -and $Process.WaitForExit(3000)) { return }
+    try { $Process.Kill() }
+    catch [System.InvalidOperationException] { Show-JfTrace 'mpv had already closed.' }
+}
+
+function Connect-JfMpv {
+    <#
+    .SYNOPSIS
+        Connects to mpv's control channel, retrying while mpv starts. Returns $null on failure.
+    .DESCRIPTION
+        Windows: a named pipe. Elsewhere: a Unix domain socket. The pipe must be opened as
+        Asynchronous; otherwise sending a command would wait for the read that is pending.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$IpcPath,
+        [Parameter(Mandatory)][System.Diagnostics.Process]$Process,
+        [int]$TimeoutMs = 5000
+    )
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $TimeoutMs -and -not $Process.HasExited) {
+        $stream = $null
+        try {
+            if ($IsWindows) {
+                $stream = [System.IO.Pipes.NamedPipeClientStream]::new('.', ($IpcPath -replace '^\\\\\.\\pipe\\', ''), 'InOut', 'Asynchronous')
+                $stream.Connect(250)
+            }
+            else {
+                $socket = [System.Net.Sockets.Socket]::new('Unix', 'Stream', 'Unspecified')
+                try { $socket.Connect([System.Net.Sockets.UnixDomainSocketEndPoint]::new($IpcPath)) }
+                catch { $socket.Dispose(); throw }
+                $stream = [System.Net.Sockets.NetworkStream]::new($socket, $true)
+            }
+            $utf8 = [System.Text.UTF8Encoding]::new($false)
+            $writer = [System.IO.StreamWriter]::new($stream, $utf8)
+            $writer.NewLine = "`n"
+            $writer.AutoFlush = $true
+            return @{ Stream = $stream; Reader = [System.IO.StreamReader]::new($stream, $utf8); Writer = $writer; Pending = $null; Closed = $false }
+        }
+        catch {
+            if ($stream) { $stream.Dispose() }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    $null
+}
+
+function Send-JfMpvCommand {
+    <#
+    .SYNOPSIS
+        Sends one command to mpv, for example 'quit'. Returns $false if the channel is gone.
+    #>
+    param([AllowNull()][hashtable]$Ipc, [Parameter(Mandatory)][object[]]$Command)
+    if (-not $Ipc -or $Ipc.Closed) { return $false }
+    try { return $Ipc.Writer.WriteLineAsync((ConvertTo-Json -InputObject @{ command = $Command } -Compress)).Wait(1000) }
+    catch {
+        $Ipc.Closed = $true
+        return $false
+    }
+}
+
+function Read-JfMpvLine {
+    <#
+    .SYNOPSIS
+        Returns the next line from mpv, or $null if none arrives in time. Never blocks longer
+        than -TimeoutMs; an unfinished read is kept for the next call. Sets Closed at the end.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Ipc, [int]$TimeoutMs = 200)
+    if ($Ipc.Closed) { return $null }
+    try {
+        if ($null -eq $Ipc.Pending) { $Ipc.Pending = $Ipc.Reader.ReadLineAsync() }
+        if (-not $Ipc.Pending.Wait($TimeoutMs)) { return $null }
+        $line = $Ipc.Pending.Result
+        $Ipc.Pending = $null
+    }
+    catch { $line = $null }
+    if ($null -eq $line) { $Ipc.Closed = $true }
+    $line
+}
+
+function Get-JfPlayerState {
+    <#
+    .SYNOPSIS
+        Returns a fresh record of what mpv is doing. Position is the last known one, in ticks.
+    #>
+    param([long]$StartTicks = 0)
+    @{ Started = $false; Position = $StartTicks; Duration = 0L; Paused = $false; Eof = $false; EndReason = '' }
+}
+
+function Update-JfPlayerState {
+    <#
+    .SYNOPSIS
+        Applies one JSON line from mpv to the player state; everything unknown is ignored.
+    .DESCRIPTION
+        mpv sends time-pos without a value when a file ends. The last good position is kept then,
+        because that is the one to report to Jellyfin.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only changes the in-memory record passed in.')]
+    param([Parameter(Mandatory)][hashtable]$State, [AllowEmptyString()][string]$Line)
+    try { $message = ConvertFrom-Json -InputObject $Line }
+    catch { return }
+    $kind = Get-JfProp $message 'event'
+    if ($kind -eq 'end-file') {
+        $State.EndReason = [string](Get-JfProp $message 'reason' -Default '')
+        return
+    }
+    $data = Get-JfProp $message 'data'
+    if ($kind -ne 'property-change' -or $null -eq $data) { return }
+    switch (Get-JfProp $message 'name') {
+        'time-pos' {
+            $State.Position = [long]([math]::Max(0.0, [double]$data) * $script:TicksPerSecond)
+            $State.Started = $true
+        }
+        'duration' { $State.Duration = [long]([double]$data * $script:TicksPerSecond) }
+        'pause' { $State.Paused = [bool]$data }
+        'eof-reached' { $State.Eof = [bool]$data }
+    }
+}
+
+function Get-JfStopPosition {
+    <#
+    .SYNOPSIS
+        Decides what to report when playback ends. Returns @{ Ticks; Finished; EndedEarly }.
+    .DESCRIPTION
+        Finished means the last 5 seconds were reached, or mpv hit the end of the file. mpv also
+        says "end of file" when the connection drops, so that only counts past 90% of the length;
+        before that it is EndedEarly and the real position is kept.
+    #>
+    param([Parameter(Mandatory)][hashtable]$State, [long]$RunTime = 0)
+    if ($RunTime -le 0) { $RunTime = $State.Duration }
+    $atEnd = $State.Eof -or $State.EndReason -eq 'eof'
+    $margin = [math]::Min(5 * $script:TicksPerSecond, $RunTime / 10)
+    $finished = $State.Started -and $(
+        if ($RunTime -le 0) { $atEnd }
+        else { $State.Position -ge $RunTime - $margin -or ($atEnd -and $State.Position -ge 0.9 * $RunTime) }
+    )
+    [pscustomobject]@{
+        Ticks      = if ($finished) { [math]::Max($RunTime, $State.Position) } else { $State.Position }
+        Finished   = [bool]$finished
+        EndedEarly = [bool]($State.Started -and -not $finished -and ($atEnd -or $State.EndReason -eq 'error'))
+    }
+}
+
+function Get-JfPlaySession {
+    <#
+    .SYNOPSIS
+        Returns the record used to report one playback to Jellyfin.
+    #>
+    param([Parameter(Mandatory)][object]$Item, [Parameter(Mandatory)][object]$Playback, [long]$StartTicks = 0)
+    @{
+        ItemId        = $Item.Id
+        MediaSourceId = $Playback.Source.Id
+        PlaySessionId = $Playback.PlaySessionId
+        PlayMethod    = $Playback.PlayMethod
+        StartTicks    = $StartTicks
+        IntervalMs    = 1000 * [math]::Max(1, $script:Jf.Config.SyncIntervalSeconds)
+        Clock         = [System.Diagnostics.Stopwatch]::StartNew()
+        Paused        = $false
+        Started       = $false
+        Warned        = $false
+    }
+}
+
+function Send-JfPlaybackReport {
+    <#
+    .SYNOPSIS
+        Reports Start, Progress or Stop to Jellyfin. Returns $true on success.
+    .DESCRIPTION
+        Never throws: a network problem must not end playback. The first failure while playing is
+        shown once. -NoReauth keeps an expired sign-in from asking for a password mid-film.
+    #>
+    param(
+        [Parameter(Mandatory)][ValidateSet('Start', 'Progress', 'Stop')][string]$Kind,
+        [Parameter(Mandatory)][hashtable]$Session,
+        [long]$Ticks,
+        [bool]$Paused
+    )
+    $path = @{ Start = '/Sessions/Playing'; Progress = '/Sessions/Playing/Progress'; Stop = '/Sessions/Playing/Stopped' }[$Kind]
+    $body = @{ ItemId = $Session.ItemId; MediaSourceId = $Session.MediaSourceId; PositionTicks = $Ticks }
+    if ($Session.PlaySessionId) { $body.PlaySessionId = $Session.PlaySessionId }
+    if ($Kind -ne 'Stop') { $body += @{ IsPaused = $Paused; IsMuted = $false; CanSeek = $true; PlayMethod = $Session.PlayMethod } }
+    try {
+        $null = Invoke-JfApi -Method POST -Path $path -Body $body -NoReauth -TimeoutSec 5
+        return $true
+    }
+    catch {
+        Show-JfTrace "  $Kind report failed: $($_.Exception.Message)"
+        if ($Kind -ne 'Stop' -and -not $Session.Warned) {
+            $Session.Warned = $true
+            Show-JfWarning "Progress is not being saved right now: $(Hide-JfSecret $_.Exception.Message) Playback continues, and jf keeps trying."
+        }
+        return $false
+    }
+}
+
+function Sync-JfPlayback {
+    <#
+    .SYNOPSIS
+        Sends whatever report is due: Start once the video really plays, then Progress at every
+        interval and at once when pause changes.
+    .DESCRIPTION
+        Start waits for the first position because Jellyfin resets an item's watched state when
+        playback starts; an mpv that fails to open the file must not cause that.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Session, [Parameter(Mandatory)][hashtable]$State)
+    if (-not $State.Started) { return }
+    if ($Session.Started -and $State.Paused -eq $Session.Paused -and $Session.Clock.ElapsedMilliseconds -lt $Session.IntervalMs) { return }
+    $Session.Paused = $State.Paused
+    $Session.Clock.Restart()
+    if ($Session.Started) {
+        $null = Send-JfPlaybackReport -Kind Progress -Session $Session -Ticks $State.Position -Paused $State.Paused
+        return
+    }
+    $Session.Started = $true
+    $null = Send-JfPlaybackReport -Kind Start -Session $Session -Ticks $Session.StartTicks -Paused $State.Paused
+}
+
+function Complete-JfPlayback {
+    <#
+    .SYNOPSIS
+        Reports the end of playback and tells the user what was saved.
+    .DESCRIPTION
+        Jellyfin itself marks an item watched from the reported position. jf only does that
+        directly when the stop report fails at the end of an item.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Session, [Parameter(Mandatory)][object]$End)
+    $at = Format-JfPosition $End.Ticks
+    if (Send-JfPlaybackReport -Kind Stop -Session $Session -Ticks $End.Ticks) {
+        if ($End.Finished) { Show-JfSuccess "$($script:Jf.Sym.Check) Watched to the end." }
+        else { Show-JfLine "Stopped at $at." }
+        return
+    }
+    if ($End.Finished) {
+        try {
+            $null = Invoke-JfApi -Method POST -Path "/UserPlayedItems/$($Session.ItemId)" -Query @{ userId = $script:Jf.UserId } -NoReauth -TimeoutSec 10
+            Show-JfSuccess "$($script:Jf.Sym.Check) Marked as watched."
+            return
+        }
+        catch { Show-JfTrace "  mark as watched failed: $($_.Exception.Message)" }
+    }
+    Show-JfWarning "Jellyfin could not be told where you stopped ($at). Its last saved position may be a little earlier."
+}
+
+function Test-JfStopKey {
+    <#
+    .SYNOPSIS
+        Reads all waiting key presses; returns $true if Ctrl+C was among them. Other keys are
+        dropped, so they do not end up in the next menu.
+    #>
+    $stop = $false
+    while (-not [Console]::IsInputRedirected -and [Console]::KeyAvailable) {
+        $key = [Console]::ReadKey($true)
+        if ($key.Key -eq 'C' -and $key.Modifiers.HasFlag([ConsoleModifiers]::Control)) { $stop = $true }
+    }
+    $stop
+}
+
+function Watch-JfMpv {
+    <#
+    .SYNOPSIS
+        Follows mpv until it closes: keeps the player state current, sends the reports that are
+        due, and closes mpv on Ctrl+C. Returns $true if the user pressed Ctrl+C.
+    #>
+    param(
+        [Parameter(Mandatory)][System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory)][string]$IpcPath,
+        [Parameter(Mandatory)][hashtable]$State,
+        [AllowNull()][hashtable]$Session
+    )
+    $ipc = $null
+    $stopClock = $null
+    try {
+        $ipc = Connect-JfMpv -IpcPath $IpcPath -Process $Process
+        if ($ipc) {
+            $id = 0
+            foreach ($property in 'time-pos', 'pause', 'duration', 'eof-reached') {
+                $id++
+                $null = Send-JfMpvCommand -Ipc $ipc -Command 'observe_property', $id, $property
+            }
+        }
+        elseif ($Session -and -not $Process.HasExited) {
+            Show-JfWarning 'jf could not connect to mpv, so progress will not be saved this time.'
+        }
+        while (-not $Process.HasExited) {
+            if ((Test-JfStopKey) -and -not $stopClock) {
+                $stopClock = [System.Diagnostics.Stopwatch]::StartNew()
+                if (-not (Send-JfMpvCommand -Ipc $ipc -Command 'quit')) { $null = $Process.CloseMainWindow() }
+            }
+            if ($stopClock -and $stopClock.ElapsedMilliseconds -gt 3000) { Stop-JfMpv -Process $Process }
+            if ($ipc -and -not $ipc.Closed) {
+                $line = Read-JfMpvLine -Ipc $ipc
+                if ($line) { Update-JfPlayerState -State $State -Line $line }
+            }
+            else { $null = $Process.WaitForExit(200) }
+            if ($Session -and -not $stopClock) { Sync-JfPlayback -Session $Session -State $State }
+        }
+        # mpv's last words, among them the reason the file ended.
+        while ($ipc -and -not $ipc.Closed) {
+            $line = Read-JfMpvLine -Ipc $ipc -TimeoutMs 500
+            if ($null -eq $line) { break }
+            Update-JfPlayerState -State $State -Line $line
+        }
+    }
+    finally {
+        Stop-JfMpv -Process $Process   # only still running if jf itself is being ended
+        if ($ipc) { $ipc.Stream.Dispose() }
+    }
+    [bool]$stopClock
+}
+
+function Get-JfPlaybackProblem {
+    <#
+    .SYNOPSIS
+        Explains why mpv failed, by asking the server for the same stream.
+    #>
+    param([int]$ExitCode, [Parameter(Mandatory)][string]$Url)
+    if ($ExitCode -eq 1) { return 'mpv did not accept its options. Check MpvExtraArgs in the config.' }
+    $status = 0
+    try {
+        $response = Invoke-WebRequest -Uri $Url -Method Head -TimeoutSec 15 -SkipCertificateCheck:([bool]$script:Jf.Insecure) `
+            -Headers @{ Authorization = Get-JfAuthHeader -Token $script:Jf.Token -DeviceId $script:Jf.DeviceId }
+        $status = [int]$response.StatusCode
+    }
+    catch { $status = Get-JfHttpStatus $_ }
+    if ($status -in 401, 403) { return "The server refused the stream ($status). Your account may not be allowed to play this, or your sign-in has expired." }
+    if ($status -eq 404) { return 'The server cannot find the file. It may have been moved or deleted; a library scan would show that.' }
+    if ($status -ge 500) { return "The server had an error while opening the file ($status)." }
+    if ($status -eq 0) { return 'The server could not be reached. Check your network connection.' }
+    'The server offers the file, but mpv could not open it. It may be damaged, use a format mpv cannot play, or mpv could not verify the certificate of the server.'
+}
+
+function Save-JfMpvLog {
+    <#
+    .SYNOPSIS
+        Copies mpv's log to its final place with the token removed, and deletes the original
+        (mpv writes its whole command line into it). Returns the new path.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $final = Join-Path ([System.IO.Path]::GetTempPath()) 'jf-cli-mpv.log'
+    [System.IO.File]::WriteAllText($final, (Hide-JfSecret ([System.IO.File]::ReadAllText($Path))))
+    Remove-Item -LiteralPath $Path -Force
+    $final
+}
+
+function Invoke-JfPlayer {
+    <#
+    .SYNOPSIS
+        Plays an item in mpv from the given position, reports to Jellyfin, and waits until mpv
+        closes. Returns @{ Played; Finished; Ticks }.
+    .DESCRIPTION
+        While mpv runs, Ctrl+C is read as an ordinary key. A normal Ctrl+C would end the whole
+        script, and PowerShell cannot continue to a menu from there. The stop report is in a
+        finally block, so it is also sent when something else ends jf.
+    #>
+    param([Parameter(Mandatory)][object]$Item, [Parameter(Mandatory)][object]$Playback, [long]$StartTicks = 0)
+    $mpv = Get-JfMpvPath
+    $rawLog = if ($script:Jf.Trace) { Join-Path (New-JfTempFolder) 'mpv.log' } else { '' }
+    $ipcPath = Get-JfIpcPath
+    $arguments = @(Get-JfMpvArgument -Item $Item -Playback $Playback -StartTicks $StartTicks -IpcPath $ipcPath -LogFile $rawLog)
+    $state = Get-JfPlayerState -StartTicks $StartTicks
+    $noSync = [bool](Get-JfProp $script:Jf.Run 'NoSync' -Default $false)
+    $session = if ($noSync) { $null } else { Get-JfPlaySession -Item $Item -Playback $Playback -StartTicks $StartTicks }
+    $runTime = [long](Get-JfProp $Playback.Source 'RunTimeTicks' -Default (Get-JfProp $Item 'RunTimeTicks' -Default 0))
+
+    $from = if ($StartTicks -gt 0) { " from $(Format-JfPosition $StartTicks)" } else { '' }
+    $hint = if ($noSync) { 'q in mpv to stop; progress is not saved' } else { 'q in mpv to stop' }
+    $transcode = $Playback.PlayMethod -eq 'Transcode'
+    if ($transcode) { $from += " at $(Format-JfBitrate $script:Jf.Run.Bitrate)" }
+    Show-JfSuccess "$($script:Jf.Sym.Play) Playing $(Get-JfShortTitle $Item)$from ($hint)"
+
+    $log = ''
+    $process = $null
+    $stopped = $false
+    $exitCode = 0
+    $hasKeyboard = -not [Console]::IsInputRedirected
+    if ($hasKeyboard) { [Console]::TreatControlCAsInput = $true }
+    try {
+        $process = Start-JfMpv -Path $mpv -Argument $arguments
+        $stopped = Watch-JfMpv -Process $process -IpcPath $ipcPath -State $state -Session $session
+        $exitCode = $process.ExitCode
+    }
+    finally {
+        $end = Get-JfStopPosition -State $state -RunTime $runTime
+        if ($session -and $session.Started) { Complete-JfPlayback -Session $session -End $end }
+        if ($transcode) { Stop-JfTranscode -PlaySessionId $Playback.PlaySessionId }
+        if ($process) { $process.Dispose() }
+        if ($rawLog) { $log = Save-JfMpvLog -Path $rawLog }
+        if ($hasKeyboard) {
+            $null = Test-JfStopKey
+            [Console]::TreatControlCAsInput = $false
+        }
+    }
+    if (-not $stopped -and -not $state.Started -and $exitCode -in 1, 2) {
+        Show-JfWarning "mpv could not play this. $(Get-JfPlaybackProblem -ExitCode $exitCode -Url $arguments[-1])"
+        if ($log) { foreach ($line in (Get-Content -LiteralPath $log -Tail 15)) { Show-JfTrace "  $line" } }
+    }
+    elseif ($end.EndedEarly) {
+        Show-JfWarning "The video ended early, at $(Format-JfPosition $end.Ticks) of $(Format-JfPosition $runTime). The connection may have dropped, so it was not marked as watched."
+    }
+    if ($log) { Show-JfTrace "mpv log: $log" }
+    [pscustomobject]@{ Played = $state.Started; Finished = $end.Finished; Ticks = $end.Ticks }
+}
+
+function Update-JfScreenItem {
+    <#
+    .SYNOPSIS
+        Refreshes the watched state of items, their seasons and their series in every open list,
+        so the lists show the current state after playing or marking something.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only changes the in-memory lists behind the menus.')]
+    param([Parameter(Mandatory)][object[]]$Item)
+    $ids = @(foreach ($one in $Item) { foreach ($field in 'Id', 'SeasonId', 'SeriesId') { Get-JfProp $one $field } }) |
+        Where-Object { $_ } | Select-Object -Unique
+    $ids = @($ids)
+    $data = @{}
+    try {
+        for ($i = 0; $i -lt $ids.Count; $i += 50) {
+            $some = $ids[$i..([math]::Min($i + 49, $ids.Count - 1))]
+            $page = Invoke-JfApi -Path '/Items' -Query @{ userId = $script:Jf.UserId; ids = $some; enableImages = $false }
+            foreach ($entry in @($page.Items)) { $data[[string](Get-JfProp $entry 'Id')] = Get-JfProp $entry 'UserData' }
+        }
+    }
+    catch [JfException] {
+        Show-JfTrace "Could not refresh the lists: $($_.Exception.Message)"
+        return
+    }
+    foreach ($screen in $script:Jf.Nav) {
+        if (-not $screen.ContainsKey('Items')) { continue }
+        foreach ($entry in $screen.Items) {
+            $new = $data[[string](Get-JfProp $entry 'Id')]
+            if ($new) { $entry | Add-Member -NotePropertyName UserData -NotePropertyValue $new -Force }
+        }
+    }
+}
+
+function Switch-JfWatched {
+    <#
+    .SYNOPSIS
+        Marks items watched, or unwatched when all of them already are (ctrl-w).
+    #>
+    param([Parameter(Mandatory)][object[]]$Item)
+    if (Get-JfProp $script:Jf.Run 'NoSync' -Default $false) {
+        Show-JfWarning 'Nothing was changed on the server, because jf was started with -NoSync.'
+        return
+    }
+    $unwatched = @($Item | Where-Object { -not (Get-JfProp $_ 'UserData.Played' -Default $false) })
+    $method = if ($unwatched.Count -gt 0) { 'POST' } else { 'DELETE' }
+    $targets = if ($unwatched.Count -gt 0) { $unwatched } else { $Item }
+    foreach ($target in $targets) {
+        $null = Invoke-JfApi -Method $method -Path "/UserPlayedItems/$($target.Id)" -Query @{ userId = $script:Jf.UserId }
+    }
+    Update-JfScreenItem -Item $targets
+}
+
+#endregion
+
+#region Downloads --------------------------------------------------------------------------
+
+function ConvertTo-JfFileName {
+    <#
+    .SYNOPSIS
+        Makes a title safe as a file or folder name on Windows (and so everywhere else).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [string]$Default = 'Untitled')
+    $name = [regex]::Replace("$Text", '[<>:"/\\|?*\x00-\x1f]', '')
+    $name = ($name -replace '\s+', ' ').Trim().TrimEnd('.', ' ')
+    if ($name.Length -gt 120) {
+        $end = if ([char]::IsHighSurrogate($name[119])) { 119 } else { 120 }
+        $name = $name.Substring(0, $end).TrimEnd('.', ' ')
+    }
+    if (-not $name) { return $Default }
+    if ($name -match '^(con|prn|aux|nul|com\d|lpt\d)(\.|$)') { return "_$name" }   # reserved on Windows
+    $name
+}
+
+function Get-JfDownloadFolder {
+    <#
+    .SYNOPSIS
+        Returns DownloadDir as a full path ('~' and %VARIABLES% are allowed).
+    #>
+    $folder = [Environment]::ExpandEnvironmentVariables("$($script:Jf.Config.DownloadDir)".Trim())
+    if (-not $folder) { $folder = (Get-JfDefaultConfig).DownloadDir }
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($folder)
+}
+
+function Get-JfDownloadPath {
+    <#
+    .SYNOPSIS
+        Returns where an item is saved, without the extension:
+        <Series>/Season 01/S01E03 - Title, or Movies/<Title> (<Year>).
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $title = ConvertTo-JfPlainText (Get-JfProp $Item 'Name' -Default '')
+    if ((Get-JfProp $Item 'Type') -eq 'Episode') {
+        $parts.Add((ConvertTo-JfFileName (Get-JfProp $Item 'SeriesName') -Default 'Unknown series'))
+        $season = Get-JfProp $Item 'ParentIndexNumber'
+        $seasonName = [string](Get-JfProp $Item 'SeasonName' -Default '')
+        if ($null -eq $season) { if ($seasonName) { $parts.Add((ConvertTo-JfFileName $seasonName)) } }
+        elseif ([int]$season -eq 0) { $parts.Add('Specials') }
+        else { $parts.Add(('Season {0:00}' -f [int]$season)) }
+        $code = if ($null -ne (Get-JfProp $Item 'IndexNumber')) { Get-JfEpisodeCode $Item } else { '' }
+        $parts.Add((ConvertTo-JfFileName ((@($code, $title) | Where-Object { $_ }) -join ' - ') -Default 'Untitled'))
+    }
+    else {
+        $parts.Add('Movies')
+        $year = Get-JfProp $Item 'ProductionYear'
+        $name = ConvertTo-JfFileName $title
+        $parts.Add($(if ($year) { "$name ($year)" } else { $name }))
+    }
+    [System.IO.Path]::Combine([string[]](@(Get-JfDownloadFolder) + $parts))
+}
+
+function Get-JfDownloadExtension {
+    <#
+    .SYNOPSIS
+        Returns the file extension from the Content-Disposition header, else from Container.
+    #>
+    param([AllowNull()][object]$Disposition, [AllowNull()][AllowEmptyString()][string]$Container)
+    foreach ($field in 'FileNameStar', 'FileName') {
+        $name = "$(Get-JfProp $Disposition $field)".Trim('"')
+        if ($name -match '\.([A-Za-z0-9]{1,5})$') { return $Matches[1].ToLowerInvariant() }
+    }
+    # Container can list several names for one format, such as 'mov,mp4,m4a'.
+    $names = @("$Container".ToLowerInvariant().Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[a-z0-9]{1,5}$' })
+    if ('mp4' -in $names) { return 'mp4' }
+    if ($names.Count -gt 0) { return $names[0] }
+    'mkv'
+}
+
+function Get-JfHttpClient {
+    <#
+    .SYNOPSIS
+        Returns the .NET client for downloads. Invoke-WebRequest cannot show progress in a
+        usable way or be stopped with Ctrl+C without ending jf.
+    #>
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    if ($script:Jf.Insecure) {
+        $handler.ServerCertificateCustomValidationCallback = [System.Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator
+    }
+    $client = [System.Net.Http.HttpClient]::new($handler, $true)
+    $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan   # Wait-JfTransfer watches for stalls
+    $client
+}
+
+function Show-JfProgress {
+    <#
+    .SYNOPSIS
+        Redraws the one-line progress of a download, cut to the width of the window.
+    #>
+    param([string]$Name, [long]$Done, [long]$Total, [double]$Seconds)
+    if ([Console]::IsOutputRedirected) { return }
+    $speed = if ($Seconds -gt 0.5) { $Done / $Seconds } else { 0 }
+    $dot = " $($script:Jf.Sym.Dot) "
+    $text = if ($Done -gt 0) { Format-JfSize $Done } else { '0 MB' }
+    if ($Total -gt 0) { $text = "$([math]::Floor(100.0 * $Done / $Total))%$dot$text of $(Format-JfSize $Total)" }
+    if ($speed -gt 0) {
+        $text += "$dot$(Format-JfSize ([long]$speed))/s"
+        if ($Total -gt $Done) { $text += "$dot$(Format-JfPosition ([long](($Total - $Done) / $speed * $script:TicksPerSecond))) left" }
+    }
+    $room = [math]::Max(10, $Host.UI.RawUI.WindowSize.Width - $text.Length - 4)
+    if ($Name.Length -gt $room) { $Name = $Name.Substring(0, $room - 1) + $script:Jf.Sym.Ellipsis }
+    Write-Host "`r$([char]27)[K$Name  $text" -NoNewline
+}
+
+function Wait-JfTransfer {
+    <#
+    .SYNOPSIS
+        Waits for a .NET task while showing progress. Returns $false when Ctrl+C was pressed.
+        Throws when nothing arrives for a minute, or with the task's own error.
+    #>
+    param(
+        [Parameter(Mandatory)][System.Threading.Tasks.Task]$Task,
+        [Parameter(Mandatory)][System.Threading.CancellationTokenSource]$Cancel,
+        [AllowNull()][System.IO.Stream]$File,
+        [string]$Name,
+        [long]$Total,
+        [int]$StallSeconds = 60
+    )
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $quiet = [System.Diagnostics.Stopwatch]::StartNew()
+    $last = 0L
+    while ([System.Threading.Tasks.Task]::WaitAny(@($Task), 250) -lt 0) {
+        if (Test-JfStopKey) {
+            $Cancel.Cancel()
+            $null = [System.Threading.Tasks.Task]::WaitAny(@($Task), 5000)
+            return $false
+        }
+        if ($File) {
+            $done = $File.Position
+            if ($done -ne $last) { $quiet.Restart(); $last = $done }
+            Show-JfProgress -Name $Name -Done $done -Total $Total -Seconds $clock.Elapsed.TotalSeconds
+        }
+        if ($quiet.Elapsed.TotalSeconds -ge $StallSeconds) {
+            $Cancel.Cancel()
+            $null = [System.Threading.Tasks.Task]::WaitAny(@($Task), 5000)
+            throw [JfException]::new("The server sent nothing for $StallSeconds seconds, so the download was stopped.")
+        }
+    }
+    if ($Task.IsFaulted) { throw $Task.Exception.GetBaseException() }
+    $true
+}
+
+function Test-JfFreeSpace {
+    <#
+    .SYNOPSIS
+        Throws when a drive has less room than a file needs. Network paths are not checked.
+    #>
+    param([Parameter(Mandatory)][string]$Folder, [long]$Bytes)
+    try { $free = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($Folder)).AvailableFreeSpace }
+    catch { return }
+    if ($free -lt $Bytes) {
+        throw [JfException]::new("Not enough space in $Folder`: the file needs $(Format-JfSize $Bytes), and $(Format-JfSize $free) is free.")
+    }
+}
+
+function Save-JfDownload {
+    <#
+    .SYNOPSIS
+        Downloads one item. Returns @{ State; Bytes; Path }; State is Saved, Exists or Cancelled.
+    .DESCRIPTION
+        The data goes to '<name>.part', which only gets its real name once it is complete, so an
+        interrupted download never looks finished.
+    #>
+    param([Parameter(Mandatory)][System.Net.Http.HttpClient]$Client, [Parameter(Mandatory)][object]$Item, [string]$Name)
+    $url = Get-JfUrl -BaseUrl $script:Jf.ServerUrl -Path "/Items/$($Item.Id)/Download"
+    $result = [pscustomobject]@{ State = 'Cancelled'; Bytes = 0L; Path = '' }
+    $cancel = [System.Threading.CancellationTokenSource]::new()
+    $request = [System.Net.Http.HttpRequestMessage]::new('GET', $url)
+    $null = $request.Headers.TryAddWithoutValidation('Authorization', (Get-JfAuthHeader -Token $script:Jf.Token -DeviceId $script:Jf.DeviceId))
+    $null = $request.Headers.TryAddWithoutValidation('User-Agent', "jf-cli/$($script:JfVersion)")
+    $response = $null
+    $file = $null
+    $part = ''
+    Show-JfTrace "$($script:Jf.Sym.Arrow) GET $url"
+    try {
+        $task = $Client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cancel.Token)
+        if (-not (Wait-JfTransfer -Task $task -Cancel $cancel -Name $Name)) { return $result }
+        $response = $task.Result
+        if ([int]$response.StatusCode -eq 403) {
+            throw [JfException]::new('Your account may not download from this server. An administrator can allow it: Dashboard > Users > your user > "Allow media downloads".', 403)
+        }
+        if (-not $response.IsSuccessStatusCode) {
+            throw [Microsoft.PowerShell.Commands.HttpResponseException]::new("Status $([int]$response.StatusCode)", $response)
+        }
+        $headers = $response.Content.Headers
+        $total = [long]$(if ($null -ne $headers.ContentLength) { $headers.ContentLength } else { 0 })
+        $extension = Get-JfDownloadExtension -Disposition $headers.ContentDisposition -Container (Get-JfProp $Item 'Container' -Default '')
+        $target = "$(Get-JfDownloadPath $Item).$extension"
+        $result.Path = $target
+        $result.Bytes = $total
+        if ($total -gt 0 -and [System.IO.File]::Exists($target) -and [System.IO.FileInfo]::new($target).Length -eq $total) {
+            $result.State = 'Exists'
+            return $result
+        }
+        $folder = [System.IO.Path]::GetDirectoryName($target)
+        $null = [System.IO.Directory]::CreateDirectory($folder)
+        Test-JfFreeSpace -Folder $folder -Bytes $total
+        $part = "$target.part"
+        $file = [System.IO.FileStream]::new($part, 'Create', 'Write', 'Read', 1MB, $true)
+        $copy = $response.Content.CopyToAsync($file, $cancel.Token)
+        if (-not (Wait-JfTransfer -Task $copy -Cancel $cancel -File $file -Name $Name -Total $total)) { return $result }
+        $result.Bytes = $file.Length
+        $file.Dispose()
+        $file = $null
+        if ($total -gt 0 -and $result.Bytes -ne $total) { throw [JfException]::new('The download is incomplete: the connection was closed too early.') }
+        [System.IO.File]::Move($part, $target, $true)
+        $result.State = 'Saved'
+        $result
+    }
+    catch {
+        $failure = $_
+        $inner = @(Get-JfExceptionChain $failure.Exception)[-1]
+        if ($failure.Exception -is [JfException]) { throw }
+        $fileError = $inner -is [System.IO.IOException] -and $inner -isnot [System.Net.Http.HttpIOException]
+        if ($part -and $fileError) { throw [JfException]::new("The download stopped: $($inner.Message)") }
+        if ($inner -is [System.UnauthorizedAccessException] -or ($fileError -and $result.Path)) {
+            throw [JfException]::new("Cannot write to $([System.IO.Path]::GetDirectoryName($result.Path)): $($inner.Message) Check DownloadDir in the settings.")
+        }
+        if ($part) { throw [JfException]::new("The connection was lost during the download ($($inner.Message)).") }
+        throw (ConvertTo-JfApiError -ErrorRecord $failure -Url $url)
+    }
+    finally {
+        Show-JfStatus
+        if ($file) { $file.Dispose() }
+        if ($part -and [System.IO.File]::Exists($part)) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+        if ($response) { $response.Dispose() }
+        $request.Dispose()
+        $cancel.Dispose()
+    }
+}
+
+function Invoke-JfDownload {
+    <#
+    .SYNOPSIS
+        Downloads items one after the other and prints a summary. Returns the number that failed.
+    #>
+    param([Parameter(Mandatory)][object[]]$Items)
+    $count = @{ Saved = 0; Exists = 0; Failed = 0 }
+    $bytes = 0L
+    $cancelled = $false
+    $s = $script:Jf.Style
+    $hasKeyboard = -not [Console]::IsInputRedirected
+    $client = Get-JfHttpClient
+    try {
+        for ($i = 0; $i -lt $Items.Count -and -not $cancelled; $i++) {
+            $name = if ($Items.Count -gt 1) { "[$($i + 1)/$($Items.Count)] " } else { '' }
+            $name += Get-JfMediaTitle $Items[$i]
+            try {
+                # Fresh details; this also signs in again if the session has expired.
+                $item = Get-JfItem -Id $Items[$i].Id
+                if ($hasKeyboard) { [Console]::TreatControlCAsInput = $true }   # see Invoke-JfPlayer
+                try { $done = Save-JfDownload -Client $client -Item $item -Name $name }
+                finally {
+                    if ($hasKeyboard) {
+                        $null = Test-JfStopKey
+                        [Console]::TreatControlCAsInput = $false
+                    }
+                }
+            }
+            catch [JfException] {
+                $count.Failed++
+                Show-JfWarning "$name failed: $($_.Exception.Message)"
+                if ($_.Exception.StatusCode -in 401, 403) {
+                    $count.Failed += $Items.Count - $i - 1   # the rest would fail the same way
+                    break
+                }
+                continue
+            }
+            if ($done.State -eq 'Cancelled') {
+                $cancelled = $true
+                Show-JfWarning "$name cancelled."
+                continue
+            }
+            $count[$done.State]++
+            if ($done.State -eq 'Saved') {
+                $bytes += $done.Bytes
+                Show-JfSuccess "$($script:Jf.Sym.Check) $name ($(Format-JfSize $done.Bytes))"
+            }
+            else { Show-JfLine "$($s.Dim)$name is already downloaded.$($s.Reset)" }
+            $last = $done.Path
+        }
+    }
+    finally { $client.Dispose() }
+    $summary = @(
+        if ($count.Saved -or -not ($count.Exists + $count.Failed)) {
+            "$(Format-JfCount -Count $count.Saved -Singular 'file' -Plural 'files') downloaded$(if ($bytes) { " ($(Format-JfSize $bytes))" })"
+        }
+        if ($count.Exists) { "$($count.Exists) already there" }
+        if ($count.Failed) { "$($count.Failed) failed" }
+        if ($cancelled) { 'the rest was cancelled' }
+    ) -join ', '
+    Show-JfLine "$summary."
+    if ($count.Saved + $count.Exists -gt 0) { Show-JfLine "Folder: $([System.IO.Path]::GetDirectoryName($last))" }
+    $count.Failed
+}
+
+#endregion
+
+#region Settings ---------------------------------------------------------------------------
+
+function Get-JfSettingList {
+    <#
+    .SYNOPSIS
+        Lists what the Settings menu offers. Kind decides how a value is changed.
+    #>
+    $languages = 'Language codes, most wanted first, separated by commas (for example jpn,eng).'
+    [pscustomobject]@{ Key = 'AudioLanguages'; Text = 'Audio languages'; Kind = 'Languages'; Help = $languages }
+    [pscustomobject]@{ Key = 'SubtitleLanguages'; Text = 'Subtitle languages'; Kind = 'Languages'; Help = $languages }
+    [pscustomobject]@{ Key = 'ResumeMode'; Text = 'Resume partly watched'; Kind = 'Resume'; Help = '' }
+    [pscustomobject]@{ Key = 'AutoplayNext'; Text = 'Autoplay next episode'; Kind = 'Switch'; Help = '' }
+    [pscustomobject]@{ Key = 'AutoplayCountdownSeconds'; Text = 'Autoplay countdown'; Kind = 'Number'; Help = 'Seconds before the next episode starts (0 to 60).' }
+    [pscustomobject]@{ Key = 'SyncIntervalSeconds'; Text = 'Save progress every'; Kind = 'Number'; Help = 'Seconds between progress reports to Jellyfin (1 to 60).' }
+    [pscustomobject]@{ Key = 'ShowSpecials'; Text = 'Show Specials'; Kind = 'Switch'; Help = '' }
+    [pscustomobject]@{ Key = 'AsciiOnly'; Text = 'Plain ASCII symbols'; Kind = 'Switch'; Help = '' }
+    [pscustomobject]@{ Key = 'DownloadDir'; Text = 'Download folder'; Kind = 'Text'; Help = 'Folder for downloads. ~ is your home folder.' }
+    [pscustomobject]@{ Key = 'MpvPath'; Text = 'mpv program'; Kind = 'File'; Help = 'Full path of mpv, only needed when jf does not find it by itself.' }
+    [pscustomobject]@{ Key = 'MpvExtraArgs'; Text = 'Extra mpv options'; Kind = 'List'; Help = 'For example --fullscreen' }
+    [pscustomobject]@{ Key = 'FzfExtraArgs'; Text = 'Extra fzf options'; Kind = 'List'; Help = 'For example --color=light' }
+    [pscustomobject]@{ Key = ''; Text = 'Switch server'; Kind = 'Server'; Help = '' }
+    [pscustomobject]@{ Key = ''; Text = 'Sign out'; Kind = 'SignOut'; Help = '' }
+}
+
+function Format-JfSetting {
+    <#
+    .SYNOPSIS
+        Builds the label of a setting: its name and current value in two columns.
+    #>
+    param([Parameter(Mandatory)][object]$Setting)
+    $s = $script:Jf.Style
+    $value = if ($Setting.Key) { $script:Jf.Config[$Setting.Key] } else { $null }
+    $shown = switch ($Setting.Kind) {
+        'Switch' { if ($value) { 'on' } else { 'off' } }
+        'Number' { "$value s" }
+        'List' { if (@($value).Count) { @($value) -join ' ' } else { 'none' } }
+        'File' { if ($value) { $value } else { 'automatic' } }
+        'Server' { $script:Jf.ServerUrl }
+        'SignOut' { $script:Jf.UserName }
+        default { if ($value) { $value } else { 'no preference' } }
+    }
+    "$($s.Bold)$($Setting.Text.PadRight(24))$($s.Reset)$(ConvertTo-JfPlainText $shown)"
+}
+
+function Test-JfFzfOption {
+    <#
+    .SYNOPSIS
+        Checks that fzf accepts extra options. A wrong one would break every menu, including the
+        one needed to correct it.
+    #>
+    param([AllowEmptyCollection()][string[]]$Option)
+    if (-not $script:Jf.FzfPath -or $Option.Count -eq 0) { return $true }
+    $message = 'test' | & $script:Jf.FzfPath @Option '--filter=test' 2>&1
+    if ($LASTEXITCODE -in 0, 1) { return $true }
+    Show-JfWarning "fzf does not accept that: $(ConvertTo-JfPlainText "$(@($message)[0])")"
+    $false
+}
+
+function Read-JfSetting {
+    <#
+    .SYNOPSIS
+        Asks for a new value. Returns @{ Value } or $null to keep the current one.
+    #>
+    param([Parameter(Mandatory)][object]$Setting)
+    $default = (Get-JfDefaultConfig)[$Setting.Key]
+    Show-JfLine $Setting.Help
+    if ($Setting.Kind -eq 'List') {
+        Show-JfLine 'Type one option per line and finish with an empty line. A single - removes all options.'
+        $lines = [System.Collections.Generic.List[string]]::new()
+        while ($true) {
+            $line = "$(Read-Host -Prompt "Option $($lines.Count + 1)")".Trim()
+            if ($line -eq '-' -and $lines.Count -eq 0) { return @{ Value = [string[]]@() } }
+            if (-not $line) { break }
+            $lines.Add($line)
+        }
+        if ($lines.Count -eq 0) { return $null }
+        if ($Setting.Key -eq 'FzfExtraArgs' -and -not (Test-JfFzfOption $lines.ToArray())) { return $null }
+        return @{ Value = $lines.ToArray() }
+    }
+    while ($true) {
+        $text = "$(Read-Host -Prompt "$($Setting.Text) (empty keeps it, - restores the default)")".Trim()
+        if (-not $text) { return $null }
+        if ($text -eq '-') { return @{ Value = $default } }
+        switch ($Setting.Kind) {
+            'Number' {
+                $low = if ($Setting.Key -eq 'SyncIntervalSeconds') { 1 } else { 0 }
+                $number = 0
+                if ([int]::TryParse($text, [ref]$number) -and $number -ge $low -and $number -le 60) { return @{ Value = $number } }
+                Show-JfWarning "Type a whole number from $low to 60."
+            }
+            'Languages' {
+                $codes = @($text.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                if (@($codes | Where-Object { $_ -notmatch '^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$' }).Count -eq 0) { return @{ Value = $codes -join ',' } }
+                Show-JfWarning "Use codes of two or three letters, such as 'hun,eng'."
+            }
+            'File' {
+                $path = $text.Trim('"')
+                if (Test-Path -LiteralPath $path -PathType Leaf) { return @{ Value = (Resolve-Path -LiteralPath $path).ProviderPath } }
+                Show-JfWarning "There is no file at $path."
+            }
+            default { return @{ Value = $text.Trim('"') } }
+        }
+    }
+}
+
+function Save-JfSetting {
+    <#
+    .SYNOPSIS
+        Stores a changed setting in the config file and applies it to this run.
+    #>
+    param([Parameter(Mandatory)][string]$Key, [AllowNull()][AllowEmptyString()][AllowEmptyCollection()][object]$Value)
+    $script:Jf.Config[$Key] = $Value
+    Save-JfConfig -Config $script:Jf.Config -Path $script:Jf.ConfigPath
+    switch ($Key) {
+        'AsciiOnly' { $script:Jf.Sym = Get-JfSymbolSet -Ascii $Value }
+        'ResumeMode' { $script:Jf.Run.ResumeMode = $Value }
+        'MpvPath' { $script:Jf.MpvPath = $null }
+    }
+}
+
+function Switch-JfServer {
+    <#
+    .SYNOPSIS
+        Asks for another server and signs in there. If that fails or is cancelled, everything
+        stays as it was. On success, the token for the previous server is revoked.
+    #>
+    if ($script:Jf.ServerFromEnv -or $script:Jf.TokenFromEnv) {
+        throw [JfException]::new('JF_SERVER or JF_TOKEN is set, and overrides the saved server. Remove it first.')
+    }
+    $config = $script:Jf.Config
+    $old = @{ Url = $script:Jf.ServerUrl; Token = $script:Jf.Token; UserId = $script:Jf.UserId; UserName = $script:Jf.UserName; Config = @{} }
+    foreach ($key in 'ServerUrl', 'AccessToken', 'TokenProtection', 'UserId', 'UserName') { $old.Config[$key] = $config[$key] }
+    $done = $false
+    try {
+        # Forget the token first, so it can never be sent to the new server.
+        $script:Jf.Token = ''
+        foreach ($key in 'AccessToken', 'TokenProtection', 'UserId', 'UserName') { $config[$key] = '' }
+        $null = Request-JfServerUrl
+        Invoke-JfLogin
+        $null = Confirm-JfSession
+        $done = $true
+    }
+    finally {
+        if (-not $done) {
+            foreach ($key in $old.Config.Keys) { $config[$key] = $old.Config[$key] }
+            $script:Jf.ServerUrl = $old.Url
+            $script:Jf.Token = $old.Token
+            $script:Jf.UserId = $old.UserId
+            $script:Jf.UserName = $old.UserName
+            Save-JfConfig -Config $config -Path $script:Jf.ConfigPath
+        }
+    }
+    if (-not $old.Token) { return }
+    $new = @{ Url = $script:Jf.ServerUrl; Token = $script:Jf.Token }
+    try {
+        $script:Jf.ServerUrl = $old.Url
+        $script:Jf.Token = $old.Token
+        $null = Invoke-JfApi -Method POST -Path '/Sessions/Logout' -NoReauth -TimeoutSec 5
+    }
+    catch [JfException] {
+        # A 401 means the token is already gone, for example at the same server's other address.
+        if ($_.Exception.StatusCode -ne 401) { Show-JfWarning "jf could not sign out of $($old.Url). You can remove jf-cli there under Dashboard > Devices." }
+    }
+    finally {
+        $script:Jf.ServerUrl = $new.Url
+        $script:Jf.Token = $new.Token
+    }
+}
+
+function Show-JfSettingScreen {
+    <#
+    .SYNOPSIS
+        The Settings menu: shows the preferences and changes the chosen one.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    $pick = Select-JfItem -Items @(Get-JfSettingList) -Label { param($setting) Format-JfSetting $setting } -Prompt 'Settings' `
+        -Header (Get-JfKeyHint 'enter change') -StartIndex (Get-JfProp $Screen 'Index' -Default 0) -NoSort
+    if (-not $pick) { return $null }
+    $Screen.Index = $pick.Index
+    $setting = $pick.Items[0]
+    switch ($setting.Kind) {
+        'Switch' { Save-JfSetting -Key $setting.Key -Value (-not $script:Jf.Config[$setting.Key]) }
+        'Resume' {
+            $modes = @(
+                [pscustomobject]@{ Mode = 'Ask'; Text = 'Ask every time' }
+                [pscustomobject]@{ Mode = 'Always'; Text = 'Always resume' }
+                [pscustomobject]@{ Mode = 'Never'; Text = 'Never, start from the beginning' }
+            )
+            $current = [math]::Max(0, @($modes.Mode).IndexOf($script:Jf.Config.ResumeMode))
+            $mode = Select-JfItem -Items $modes -Label { param($option) $option.Text } -Prompt $setting.Text -StartIndex $current -NoSort -Small
+            if ($mode) { Save-JfSetting -Key $setting.Key -Value $mode.Items[0].Mode }
+        }
+        'Server' {
+            Switch-JfServer
+            return @{ Reset = @(@{ Name = 'Main' }) }
+        }
+        'SignOut' {
+            if (Confirm-JfChoice -Question 'Sign out?' -Yes 'Yes, sign out and close jf' -No 'No, go back' -DefaultNo) {
+                Invoke-JfLogout
+                Show-JfLine 'To sign in again, run: jf -Login'
+                throw [JfQuitException]::new()
+            }
+        }
+        default {
+            $new = Read-JfSetting -Setting $setting
+            if ($new) { Save-JfSetting -Key $setting.Key -Value $new.Value }
+        }
+    }
+    @{ Stay = $true }
+}
+
+#endregion
+
+#region Screens and navigation -------------------------------------------------------------
+
+# Navigation is a stack of screens ($script:Jf.Nav). A screen is a hashtable with a Name, its
+# data and the cursor Index, so going back redraws the previous list exactly where it was left.
+# A screen function returns the next screen to open, @{ Stay = $true } to be shown again,
+# @{ Reset = <screens> } to replace the whole stack (first screen first), or $null to go back
+# one level. Going back from the first screen quits.
+
+function Show-JfStatus {
+    <#
+    .SYNOPSIS
+        Shows a transient "Loading..." line; call it with no text to clear it.
+    #>
+    param([AllowEmptyString()][string]$Text = '')
+    if ($script:Jf.Trace) { return }   # the trace already shows what is going on
+    Write-Host "`r$([char]27)[K$Text" -NoNewline
+}
+
+function Get-JfKeyHint {
+    <#
+    .SYNOPSIS
+        Builds a menu's key help; Esc quits on the first screen and goes back elsewhere. Long
+        help is split over two lines, because the preview leaves little room beside the list.
+    #>
+    param([string[]]$Key)
+    $escape = if ($script:Jf.Nav.Count -le 1) { 'esc quit' } else { 'esc back' }
+    $keys = @(@($Key) + $escape | Where-Object { $_ })
+    $dot = " $($script:Jf.Sym.Dot) "
+    if ($keys.Count -le 4) { return $keys -join $dot }
+    "$($keys[0..2] -join $dot)`n$($keys[3..($keys.Count - 1)] -join $dot)"
+}
+
+function Get-JfStartIndex {
+    <#
+    .SYNOPSIS
+        Returns the index of the first item not fully watched (Specials are skipped when
+        choosing a season), or 0 when everything is watched.
+    #>
+    param([AllowEmptyCollection()][object[]]$Items)
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        $isSpecials = (Get-JfProp $Items[$i] 'Type') -eq 'Season' -and (Get-JfProp $Items[$i] 'IndexNumber' -Default -1) -eq 0
+        if (-not $isSpecials -and (Get-JfWatchState $Items[$i]).State -ne 'Watched') { return $i }
+    }
+    0
+}
+
+function Get-JfItemScreen {
+    <#
+    .SYNOPSIS
+        Returns the screen that opens an item: a series' seasons (or straight to the episodes when
+        there is only one season), a season's episodes, or playback for a movie or episode.
+    #>
+    param([Parameter(Mandatory)][object]$Item, [switch]$FromStart)
+    $type = Get-JfProp $Item 'Type'
+    if ($type -eq 'Season') {
+        $series = [pscustomobject]@{ Id = (Get-JfProp $Item 'SeriesId'); Name = (Get-JfProp $Item 'SeriesName'); Type = 'Series' }
+        return @{ Name = 'Episodes'; Series = $series; Season = $Item }
+    }
+    if ($type -ne 'Series') { return Get-JfPlayScreen -Item $Item -FromStart:$FromStart }
+    Show-JfStatus "Loading $(Get-JfItemTitle $Item)$($script:Jf.Sym.Ellipsis)"
+    try {
+        $run = $script:Jf.Run
+        if ($null -ne (Get-JfProp $run 'Season') -or (Get-JfProp $run 'EpisodeRange')) { return Get-JfShortcutScreen -Series $Item }
+        $seasons = @(Get-JfSeason -SeriesId $Item.Id)
+    }
+    finally { Show-JfStatus }
+    if ($seasons.Count -gt 1) {
+        return @{ Name = 'Seasons'; Series = $Item; Items = $seasons; Index = (Get-JfStartIndex $seasons) }
+    }
+    $season = if ($seasons.Count -eq 1) { $seasons[0] } else { $null }
+    @{ Name = 'Episodes'; Series = $Item; Season = $season }
+}
+
+function Get-JfPlayScreen {
+    <#
+    .SYNOPSIS
+        Returns the screen that plays one or more items in order, or downloads them with -Download.
+    #>
+    param([Parameter(Mandatory)][object[]]$Item, [switch]$FromStart)
+    if (Get-JfProp $script:Jf.Run 'Download' -Default $false) { return @{ Name = 'Download'; Queue = $Item } }
+    @{ Name = 'Play'; Queue = $Item; Position = 0; FromStart = [bool]$FromStart }
+}
+
+function Get-JfPlayHint {
+    <#
+    .SYNOPSIS
+        Returns the help text for Enter in a list of episodes or movies.
+    #>
+    if (Get-JfProp $script:Jf.Run 'Download' -Default $false) { 'enter download' } else { 'enter play' }
+}
+
+function Show-JfDownloadScreen {
+    <#
+    .SYNOPSIS
+        Downloads the chosen items, then goes back to the list they were chosen from.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    $failed = Invoke-JfDownload -Items $Screen.Queue
+    if ($failed -gt 0 -and $script:Jf.Nav.Count -le 1) {
+        # Started directly from the command line: make a script calling jf notice it.
+        throw [JfException]::new("$(Format-JfCount -Count $failed -Singular 'download' -Plural 'downloads') failed.")
+    }
+    $null
+}
+
+function Get-JfRangeScreen {
+    <#
+    .SYNOPSIS
+        Returns the screen that plays the episodes of -Episode, or explains why there are none.
+    #>
+    param([AllowEmptyCollection()][object[]]$Items, [Parameter(Mandatory)][object]$Range, [string]$Where)
+    $queue = @(Select-JfEpisodeRange -Items $Items -Range $Range)
+    if ($queue.Count -eq 0) {
+        $numbers = $Items | ForEach-Object { Get-JfProp $_ 'IndexNumber' } | Where-Object { $null -ne $_ } | Measure-Object -Minimum -Maximum
+        $has = if ($numbers.Count -gt 0) { " It has episodes $($numbers.Minimum) to $($numbers.Maximum)." } else { '' }
+        $asked = "episodes $($Range.Start) to $($Range.End)"
+        if ($Range.End -eq $Range.Start) { $asked = "episode $($Range.Start)" }
+        elseif ($Range.End -eq [int]::MaxValue) { $asked = "episode $($Range.Start) or later" }
+        throw [JfException]::new("$Where has no $asked.$has")
+    }
+    if ($queue.Count -gt 1) {
+        Show-JfStatus
+        Show-JfLine "Queue: $($queue.Count) episodes, $(Get-JfEpisodeCode $queue[0]) to $(Get-JfEpisodeCode $queue[-1])."
+    }
+    Get-JfPlayScreen -Item $queue
+}
+
+function Get-JfShortcutScreen {
+    <#
+    .SYNOPSIS
+        Applies -Season and -Episode to the first series that is opened, and only to that one.
+    #>
+    param([Parameter(Mandatory)][object]$Series)
+    $number = $script:Jf.Run.Season
+    $range = $script:Jf.Run.EpisodeRange
+    $script:Jf.Run.Season = $null
+    $script:Jf.Run.EpisodeRange = $null
+    $title = Get-JfItemTitle $Series
+    if ($null -eq $number) {
+        $all = @(Get-JfEpisode -SeriesId $Series.Id | Where-Object { (Get-JfProp $_ 'ParentIndexNumber' -Default -1) -ne 0 })
+        $found = @(Select-JfEpisodeRange -Items $all -Range $range)
+        $repeated = @($found | Group-Object { Get-JfProp $_ 'IndexNumber' } | Where-Object Count -GT 1)
+        if ($repeated.Count -eq 0) { return Get-JfRangeScreen -Items $all -Range $range -Where $title }
+        # Several seasons have this episode number, so ask which of them is meant.
+        $ids = @($found | ForEach-Object { Get-JfProp $_ 'SeasonId' })
+        $seasons = @(Get-JfSeason -SeriesId $Series.Id | Where-Object { $_.Id -in $ids })
+        return @{ Name = 'Seasons'; Series = $Series; Items = $seasons; Index = (Get-JfStartIndex $seasons); Range = $range }
+    }
+    $seasons = @(Get-JfSeason -SeriesId $Series.Id -All)
+    $season = @($seasons | Where-Object { (Get-JfSeasonNumber $_) -eq $number }) | Select-Object -First 1
+    if (-not $season) {
+        $known = @($seasons | ForEach-Object { Get-JfSeasonNumber $_ } | Where-Object { $null -ne $_ }) -join ', '
+        throw [JfException]::new("$title has no season $number.$(if ($known) { " It has: $known." })")
+    }
+    if (-not $range) { return @{ Name = 'Episodes'; Series = $Series; Season = $season } }
+    Get-JfRangeScreen -Items @(Get-JfEpisode -SeriesId $Series.Id -SeasonId $season.Id) -Range $range -Where "$title, $(Get-JfItemTitle $season),"
+}
+
+function Get-JfSeasonNumber {
+    <#
+    .SYNOPSIS
+        Returns a season's number, taken from its name ('13 - Thriller Bark') if it has none.
+    #>
+    param([Parameter(Mandatory)][object]$Season)
+    $number = Get-JfProp $Season 'IndexNumber'
+    if ($null -ne $number) { return [int]$number }
+    if ("$(Get-JfProp $Season 'Name')" -match '^\s*(\d{1,6})\b') { return [int]$Matches[1] }
+    $null
+}
+
+function Get-JfSearchScreen {
+    <#
+    .SYNOPSIS
+        Searches and returns the screen for the results. A single hit opens directly. Returns
+        $null when nothing matches.
+    #>
+    param([Parameter(Mandatory)][string]$Term)
+    Show-JfStatus "Searching for '$Term'$($script:Jf.Sym.Ellipsis)"
+    $found = @(Get-JfSearchResult -Term $Term)
+    Show-JfStatus
+    if ($null -ne (Get-JfProp $script:Jf.Run 'Season') -or (Get-JfProp $script:Jf.Run 'EpisodeRange')) {
+        $found = @($found | Where-Object { (Get-JfProp $_ 'Type') -eq 'Series' })   # movies have no episodes
+    }
+    if ($found.Count -eq 0) { return $null }
+    if ($found.Count -eq 1) { return Get-JfItemScreen $found[0] }
+    @{ Name = 'Items'; Title = "Results for '$Term'"; Items = $found; Index = 0 }
+}
+
+function Show-JfMainScreen {
+    <#
+    .SYNOPSIS
+        The main menu.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    $menu = @(
+        [pscustomobject]@{ Text = 'Continue watching'; Open = @{ Name = 'Feed'; Kind = 'Continue' } }
+        [pscustomobject]@{ Text = 'Next up'; Open = @{ Name = 'Feed'; Kind = 'NextUp' } }
+        [pscustomobject]@{ Text = 'Search'; Open = @{ Name = 'Search' } }
+        [pscustomobject]@{ Text = 'Browse library'; Open = @{ Name = 'Libraries' } }
+        [pscustomobject]@{ Text = 'Recently added'; Open = @{ Name = 'Feed'; Kind = 'Latest' } }
+        [pscustomobject]@{ Text = 'Settings'; Open = @{ Name = 'Settings' } }
+        [pscustomobject]@{ Text = 'Quit'; Open = $null }
+    )
+    $header = "$($script:Jf.UserName) @ $(([uri]$script:Jf.ServerUrl).Host)`n$(Get-JfKeyHint 'enter open')"
+    if (-not $Screen.ContainsKey('Index')) { $Screen.Index = 0 }
+    $pick = Select-JfItem -Items $menu -Label { param($entry) $entry.Text } -Prompt 'jf' -Header $header -StartIndex $Screen.Index -NoSort
+    if (-not $pick) { return $null }
+    $Screen.Index = $pick.Index
+    $pick.Items[0].Open
+}
+
+function Show-JfFeedScreen {
+    <#
+    .SYNOPSIS
+        Shows Continue Watching, Next Up or Recently Added. The list is loaded again every time,
+        because watching something changes it.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    $title = @{ Continue = 'Continue watching'; NextUp = 'Next up'; Latest = 'Recently added' }[$Screen.Kind]
+    Show-JfStatus "Loading $title$($script:Jf.Sym.Ellipsis)"
+    $Screen.Items = @(Get-JfFeed -Kind $Screen.Kind | Where-Object { $_ })
+    Show-JfStatus
+    if ($Screen.Items.Count -eq 0) {
+        Show-JfWarning @{
+            Continue = 'Nothing to continue: no episode or movie is partly watched.'
+            NextUp   = 'Nothing is up next. Shows appear here once you have watched an episode.'
+            Latest   = 'Nothing was added recently.'
+        }[$Screen.Kind]
+        return $null
+    }
+    # Stay on the item that was picked last, wherever it is now.
+    $index = [math]::Min([int](Get-JfProp $Screen 'Index' -Default 0), $Screen.Items.Count - 1)
+    for ($i = 0; $i -lt $Screen.Items.Count; $i++) { if ($Screen.Items[$i].Id -eq (Get-JfProp $Screen 'LastId')) { $index = $i } }
+    $verb = if ($Screen.Kind -eq 'Latest') { 'enter open' } else { Get-JfPlayHint }
+    $pick = Select-JfItem -Items $Screen.Items -Label { param($item) Format-JfItemLabel $item -WithSeries } -Prompt $title `
+        -Header (Get-JfKeyHint $verb, '? preview') -Preview { param($item) Get-JfPreviewText $item } -StartIndex $index -NoSort
+    if (-not $pick) { return $null }
+    $Screen.Index = $pick.Index
+    $Screen.LastId = $pick.Items[0].Id
+    Get-JfItemScreen $pick.Items[0]
+}
+
+function Show-JfSearchScreen {
+    <#
+    .SYNOPSIS
+        Asks for a search term and opens the results. An empty answer goes back.
+    #>
+    $term = "$(Read-Host -Prompt 'Search (empty to go back)')".Trim()
+    if (-not $term) { return $null }
+    $next = Get-JfSearchScreen -Term $term
+    if ($next) { return $next }
+    Show-JfWarning "Nothing found for '$term'."
+    @{ Stay = $true }
+}
+
+function Show-JfLibraryScreen {
+    <#
+    .SYNOPSIS
+        Lists the libraries and opens the chosen one.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    if (-not $Screen.ContainsKey('Items')) {
+        $Screen.Items = @(Get-JfLibrary)
+        $Screen.Index = 0
+    }
+    if ($Screen.Items.Count -eq 0) {
+        Show-JfWarning 'Your account has no movie or series library.'
+        return $null
+    }
+    $pick = Select-JfItem -Items $Screen.Items -Label { param($library) ConvertTo-JfPlainText $library.Name } `
+        -Prompt 'Library' -Header (Get-JfKeyHint 'enter open') -StartIndex $Screen.Index -NoSort
+    if (-not $pick) { return $null }
+    $Screen.Index = $pick.Index
+    $library = $pick.Items[0]
+    $name = ConvertTo-JfPlainText $library.Name
+    Show-JfStatus "Loading $name$($script:Jf.Sym.Ellipsis)"
+    $items = @(Get-JfLibraryItem -Library $library)
+    Show-JfStatus
+    if ($items.Count -gt 0) { return @{ Name = 'Items'; Title = $name; Items = $items; Index = 0 } }
+    Show-JfWarning "$name has no movies or series."
+    @{ Stay = $true }
+}
+
+function Show-JfItemScreen {
+    <#
+    .SYNOPSIS
+        Lists series and movies (search results or a library).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    $pick = Select-JfItem -Items $Screen.Items -Label { param($item) Format-JfItemLabel $item } -Prompt $Screen.Title `
+        -Header (Get-JfKeyHint 'enter open', 'ctrl-w watched', 'ctrl-d download', '? preview') -Expect 'ctrl-w', 'ctrl-d' `
+        -Preview { param($item) Get-JfPreviewText $item } -StartIndex $Screen.Index
+    if (-not $pick) { return $null }
+    $Screen.Index = $pick.Index
+    $item = $pick.Items[0]
+    if (-not $pick.Key) { return Get-JfItemScreen $item }
+    if ($pick.Key -eq 'ctrl-d') {
+        if ((Get-JfProp $item 'Type') -ne 'Series') { return @{ Name = 'Download'; Queue = @($item) } }
+        Show-JfWarning 'To download a series, open it and mark episodes with tab, then press ctrl-d.'
+        return @{ Stay = $true }
+    }
+    if ((Get-JfProp $item 'Type') -ne 'Series') { Switch-JfWatched -Item $item }
+    elseif (Get-JfProp $item 'UserData.Played' -Default $false) { Show-JfWarning "$(Get-JfItemTitle $item) is already fully watched." }
+    else {
+        $count = [int](Get-JfProp $item 'UserData.UnplayedItemCount' -Default 0)
+        $what = if ($count -gt 0) { Format-JfCount -Count $count -Singular 'unwatched episode' -Plural 'unwatched episodes' } else { 'everything' }
+        if (Confirm-JfChoice -Question (Get-JfItemTitle $item) -Yes "Yes, mark $what as watched" -No 'No, go back' -DefaultNo) {
+            Switch-JfWatched -Item $item
+        }
+    }
+    @{ Stay = $true }
+}
+
+function Show-JfSeasonScreen {
+    <#
+    .SYNOPSIS
+        Lists a series' seasons.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    $pick = Select-JfItem -Items $Screen.Items -Label { param($season) Format-JfItemLabel $season } `
+        -Prompt (Get-JfItemTitle $Screen.Series) -Header (Get-JfKeyHint 'enter open', '? preview') `
+        -Preview { param($season) Get-JfPreviewText $season } -StartIndex $Screen.Index -NoSort
+    if (-not $pick) { return $null }
+    $Screen.Index = $pick.Index
+    $season = $pick.Items[0]
+    if (-not $Screen.ContainsKey('Range')) { return @{ Name = 'Episodes'; Series = $Screen.Series; Season = $season } }
+    # -Episode was given without -Season: use it for the season picked now, once.
+    $range = $Screen.Range
+    $Screen.Remove('Range')
+    Get-JfRangeScreen -Items @(Get-JfEpisode -SeriesId $Screen.Series.Id -SeasonId $season.Id) -Range $range -Where (Get-JfItemTitle $season)
+}
+
+function Show-JfEpisodeScreen {
+    <#
+    .SYNOPSIS
+        Lists a season's episodes, starting at the first one that is not fully watched.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    $title = Get-JfItemTitle $Screen.Series
+    if ($Screen.Season) { $title += " $($script:Jf.Sym.Dot) $(Get-JfItemTitle $Screen.Season)" }
+    if (-not $Screen.ContainsKey('Items')) {
+        Show-JfStatus "Loading $title$($script:Jf.Sym.Ellipsis)"
+        $Screen.Items = @(Get-JfEpisode -SeriesId $Screen.Series.Id -SeasonId (Get-JfProp $Screen.Season 'Id' -Default ''))
+        $Screen.Index = Get-JfStartIndex $Screen.Items
+        Show-JfStatus
+    }
+    if ($Screen.Items.Count -eq 0) {
+        Show-JfWarning "$title has no episodes."
+        return $null
+    }
+    $episodeWidth = Get-JfEpisodeWidth $Screen.Items
+    $pick = Select-JfItem -Items $Screen.Items -Label { param($episode) Format-JfItemLabel $episode -EpisodeWidth $episodeWidth } `
+        -Prompt $title -Header (Get-JfKeyHint (Get-JfPlayHint), 'tab select', 'ctrl-r from start', 'ctrl-w watched', 'ctrl-d download', '? preview') `
+        -Multi -Expect 'ctrl-r', 'ctrl-w', 'ctrl-d' -Preview { param($episode) Get-JfPreviewText $episode } -StartIndex $Screen.Index -NoSort
+    if (-not $pick) { return $null }
+    $Screen.Index = $pick.Index
+    if ($pick.Key -eq 'ctrl-w') {
+        Switch-JfWatched -Item $pick.Items
+        return @{ Stay = $true }
+    }
+    if ($pick.Key -eq 'ctrl-d') { return @{ Name = 'Download'; Queue = $pick.Items } }
+    Get-JfPlayScreen -Item $pick.Items -FromStart:($pick.Key -eq 'ctrl-r')
+}
+
+function Show-JfPlayScreen {
+    <#
+    .SYNOPSIS
+        Plays the current item of a queue (often just one item) and decides what comes next: the
+        rest of the queue, the next episode, or the menu.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    $queued = $Screen.Queue[$Screen.Position]
+    $item = Get-JfItem -Id $queued.Id
+    if (Get-JfProp $queued 'Rewatching' -Default $false) { $item | Add-Member -NotePropertyName Rewatching -NotePropertyValue $true -Force }
+    $start = Read-JfStartPosition -Item $item -FromStart:$Screen.FromStart
+    if ($null -eq $start) { return $null }
+    $playback = Get-JfPlaybackInfo -Item $item
+    if (-not $playback) { return $null }
+    $result = Invoke-JfPlayer -Item $item -Playback $playback -StartTicks $start
+    if ($result.Played) {
+        Set-JfListCursor -Item $item
+        if (-not (Get-JfProp $script:Jf.Run 'NoSync' -Default $false)) { Update-JfScreenItem -Item $item }
+    }
+    if ($Screen.Position + 1 -lt $Screen.Queue.Count) {
+        $next = Get-JfShortTitle $Screen.Queue[$Screen.Position + 1]
+        if ($result.Finished -or (Confirm-JfChoice -Question 'Continue queue?' -Yes "Continue with $next" -No 'Stop the queue')) {
+            $Screen.Position++
+            return @{ Stay = $true }
+        }
+    }
+    if (-not $result.Played) { return $null }
+    Show-JfAfterPlayMenu -Screen $Screen -Item $item -Finished $result.Finished
+}
+
+function Set-JfListCursor {
+    <#
+    .SYNOPSIS
+        Moves the cursor of open episode and season lists to the item that was just played.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only changes the in-memory cursor of the menus.')]
+    param([Parameter(Mandatory)][object]$Item)
+    foreach ($screen in $script:Jf.Nav) {
+        if ($screen.Name -notin 'Episodes', 'Seasons' -or -not $screen.ContainsKey('Items')) { continue }
+        $id = if ($screen.Name -eq 'Episodes') { $Item.Id } else { Get-JfProp $Item 'SeasonId' }
+        for ($i = 0; $i -lt $screen.Items.Count; $i++) { if ($screen.Items[$i].Id -eq $id) { $screen.Index = $i } }
+    }
+}
+
+function Get-JfAround {
+    <#
+    .SYNOPSIS
+        Looks up the previous and next episode; returns neither when that is not possible.
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $seriesId = Get-JfProp $Item 'SeriesId'
+    if ((Get-JfProp $Item 'Type') -eq 'Episode' -and $seriesId) {
+        try { return Get-JfNeighbour -Items @(Get-JfEpisode -SeriesId $seriesId) -Id $Item.Id -ShowSpecials $script:Jf.Config.ShowSpecials }
+        catch [JfException] { Show-JfWarning "The next episode could not be looked up. $($_.Exception.Message)" }
+    }
+    [pscustomobject]@{ Previous = $null; Next = $null }
+}
+
+function Show-JfCountdown {
+    <#
+    .SYNOPSIS
+        Counts down to the next episode. Returns $false if a key was pressed (Ctrl+C included).
+    #>
+    param([int]$Seconds)
+    $hasKeyboard = -not [Console]::IsInputRedirected
+    if ($hasKeyboard) { [Console]::TreatControlCAsInput = $true }
+    try {
+        for ($left = $Seconds; $left -gt 0; $left--) {
+            Write-Host "`r$([char]27)[KNext episode in $left$($script:Jf.Sym.Ellipsis) (any key to open the menu)" -NoNewline
+            if (Wait-JfKey -Milliseconds 1000) { return $false }
+        }
+        $true
+    }
+    finally {
+        Write-Host "`r$([char]27)[K" -NoNewline
+        if ($hasKeyboard) { [Console]::TreatControlCAsInput = $false }
+    }
+}
+
+function Show-JfAfterPlayMenu {
+    <#
+    .SYNOPSIS
+        The menu after playing: next, replay, previous, pick episode, search, main menu, quit.
+        With AutoplayNext, a finished episode is followed by the next one after a countdown.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen, [Parameter(Mandatory)][object]$Item, [bool]$Finished)
+    $around = Get-JfAround -Item $Item
+    # A queue ends where the user said it should, so it does not run on by itself.
+    if ($Finished -and $around.Next -and $script:Jf.Config.AutoplayNext -and $Screen.Queue.Count -eq 1) {
+        Show-JfLine "Next: $(Get-JfShortTitle $around.Next)"
+        if (Show-JfCountdown -Seconds $script:Jf.Config.AutoplayCountdownSeconds) {
+            Set-JfPlayQueue -Screen $Screen -Item $around.Next
+            return @{ Stay = $true }
+        }
+    }
+    $inSeries = (Get-JfProp $Item 'Type') -eq 'Episode' -and (Get-JfProp $Item 'SeriesId')
+    $menu = @(
+        if ($around.Next) { [pscustomobject]@{ Do = 'Next'; Text = "Next: $(Get-JfShortTitle $around.Next)" } }
+        [pscustomobject]@{ Do = 'Replay'; Text = 'Replay' }
+        if ($around.Previous) { [pscustomobject]@{ Do = 'Previous'; Text = "Previous: $(Get-JfShortTitle $around.Previous)" } }
+        if ($inSeries) { [pscustomobject]@{ Do = 'Pick'; Text = 'Pick episode' } }
+        [pscustomobject]@{ Do = 'Search'; Text = 'Search something else' }
+        [pscustomobject]@{ Do = 'Main'; Text = 'Main menu' }
+        [pscustomobject]@{ Do = 'Quit'; Text = 'Quit' }
+    )
+    $pick = Select-JfItem -Items $menu -Label { param($entry) $entry.Text } -Prompt (Get-JfMediaTitle $Item) `
+        -Header (Get-JfKeyHint 'enter choose') -NoSort -Small
+    if (-not $pick) { return $null }
+    switch ($pick.Items[0].Do) {
+        'Next' { Set-JfPlayQueue -Screen $Screen -Item $around.Next }
+        'Previous' { Set-JfPlayQueue -Screen $Screen -Item $around.Previous }
+        'Replay' { Set-JfPlayQueue -Screen $Screen -Item $Item -FromStart }
+        'Pick' { return @{ Reset = @(Get-JfEpisodePath -Item $Item) } }
+        'Search' { return @{ Reset = @(@{ Name = 'Main'; Index = 2 }, @{ Name = 'Search' }) } }
+        'Main' { return @{ Reset = @(@{ Name = 'Main' }) } }
+        'Quit' { throw [JfQuitException]::new() }
+    }
+    @{ Stay = $true }
+}
+
+function Set-JfPlayQueue {
+    <#
+    .SYNOPSIS
+        Makes an open play screen continue with another item.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only changes the in-memory screen passed in.')]
+    param([Parameter(Mandatory)][hashtable]$Screen, [Parameter(Mandatory)][object]$Item, [switch]$FromStart)
+    $Screen.Queue = @($Item)
+    $Screen.Position = 0
+    $Screen.FromStart = [bool]$FromStart
+}
+
+function Get-JfEpisodePath {
+    <#
+    .SYNOPSIS
+        Returns the screens for "Pick episode": the lists that were already open, then the season
+        list (if there are several seasons) and the episode list, both at the item just played.
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $path = @($script:Jf.Nav.ToArray())
+    [array]::Reverse($path)
+    # Drop the play screen, and any lists of this series, which are built again below.
+    $path = @($path | Where-Object { $_.Name -ne 'Play' -and -not ($_.Name -in 'Episodes', 'Seasons' -and $_.Series.Id -eq $Item.SeriesId) })
+    $series = Get-JfItem -Id $Item.SeriesId
+    $seasons = @(Get-JfSeason -SeriesId $Item.SeriesId)
+    $season = @($seasons | Where-Object { $_.Id -eq (Get-JfProp $Item 'SeasonId') }) | Select-Object -First 1
+    if ($seasons.Count -gt 1) { $path += @{ Name = 'Seasons'; Series = $series; Items = $seasons; Index = [math]::Max(0, $seasons.IndexOf($season)) } }
+    $episodes = @(Get-JfEpisode -SeriesId $Item.SeriesId -SeasonId (Get-JfProp $season 'Id' -Default ''))
+    $index = 0
+    for ($i = 0; $i -lt $episodes.Count; $i++) { if ($episodes[$i].Id -eq $Item.Id) { $index = $i } }
+    $path += @{ Name = 'Episodes'; Series = $series; Season = $season; Items = $episodes; Index = $index }
+    $path
+}
+
+function Invoke-JfScreen {
+    <#
+    .SYNOPSIS
+        Runs one screen and returns what to do next (see the note above this section).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Screen)
+    switch ($Screen.Name) {
+        'Main' { Show-JfMainScreen $Screen }
+        'Feed' { Show-JfFeedScreen $Screen }
+        'Search' { Show-JfSearchScreen }
+        'Libraries' { Show-JfLibraryScreen $Screen }
+        'Items' { Show-JfItemScreen $Screen }
+        'Seasons' { Show-JfSeasonScreen $Screen }
+        'Episodes' { Show-JfEpisodeScreen $Screen }
+        'Play' { Show-JfPlayScreen $Screen }
+        'Download' { Show-JfDownloadScreen $Screen }
+        'Settings' { Show-JfSettingScreen $Screen }
+        default { throw "Unknown screen: $($Screen.Name)" }
+    }
+}
+
+function Get-JfFirstScreen {
+    <#
+    .SYNOPSIS
+        Picks the screen to start on from the command line: search results, libraries or the menu.
+    #>
+    $run = $script:Jf.Run
+    if ($run.Download -and $run.Bitrate -gt 0) { Show-JfWarning 'Downloads are always the original file, so -Quality is ignored.' }
+    foreach ($mode in 'Continue', 'NextUp', 'Latest') {
+        if ($run[$mode]) { return @{ Name = 'Feed'; Kind = $mode } }
+    }
+    if ($run.Browse) { return @{ Name = 'Libraries' } }
+    if (-not $run.Query) { return @{ Name = 'Main' } }
+    $screen = Get-JfSearchScreen -Term $run.Query
+    if (-not $screen) { throw [JfException]::new("Nothing found for '$($run.Query)'.") }
+    $screen
+}
+
+function Invoke-JfNavigation {
+    <#
+    .SYNOPSIS
+        Runs the menus from a first screen until the user goes back past it or quits.
+    .DESCRIPTION
+        A friendly error inside a menu (say, a network problem) is shown and goes back one level
+        instead of ending jf, unless it happened on the first screen.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Start)
+    $nav = $script:Jf.Nav
+    $nav.Clear()
+    $nav.Push($Start)
+    try {
+        while ($nav.Count -gt 0) {
+            try {
+                $next = Invoke-JfScreen $nav.Peek()
+            }
+            catch [JfException] {
+                Show-JfStatus
+                if ($nav.Count -le 1) { throw }
+                Show-JfWarning $_.Exception.Message
+                $next = $null
+            }
+            if ($null -eq $next) { $null = $nav.Pop() }
+            elseif ($next.ContainsKey('Reset')) {
+                $nav.Clear()
+                foreach ($screen in $next.Reset) { $nav.Push($screen) }
+            }
+            elseif (-not $next.ContainsKey('Stay')) { $nav.Push($next) }
+        }
+    }
+    catch [JfQuitException] {
+        $nav.Clear()
+    }
+}
+
+#endregion
+
 #region Main -------------------------------------------------------------------------------
 
 function Initialize-JfSession {
@@ -1443,8 +4324,6 @@ function Show-JfToolStatus {
     #>
     $mpv = Find-JfTool -Name mpv -Override $script:Jf.Config.MpvPath
     $fzf = Find-JfTool -Name fzf
-    $script:Jf.MpvPath = $mpv
-    $script:Jf.FzfPath = $fzf
     if ($mpv) { Show-JfLine "mpv: $mpv" }
     else {
         Show-JfWarning 'mpv was not found (checked PATH, scoop, winget, Program Files and Chocolatey). Install it with:'
@@ -1502,6 +4381,7 @@ function Invoke-JfMain {
     }
     if ($Login -and $Logout) { throw [JfException]::new('Use either -Login or -Logout, not both.') }
     $episodeRange = if ($hasEpisode) { ConvertFrom-JfEpisodeRange $Episode } else { $null }
+    $bitrate = ConvertFrom-JfQuality $Quality
     $modes = [int]$Continue.IsPresent + [int]$NextUp.IsPresent + [int]$Latest.IsPresent + [int]$Browse.IsPresent + [int][bool]$queryText
     if ($modes -gt 1) { throw [JfException]::new('Choose only one of: a search term, -Continue, -NextUp, -Latest, -Browse.') }
 
@@ -1518,6 +4398,7 @@ function Invoke-JfMain {
         $script:OutputEncoding = $utf8
 
         Initialize-JfSession -Server $Server -Trace:$Trace -Insecure:$Insecure
+        if ($Insecure) { Show-JfWarning 'Certificate checks are off for this run (-Insecure).' }
         $script:Jf.Run = @{
             Query        = $queryText
             Season       = if ($hasSeason) { $Season } else { $null }
@@ -1527,7 +4408,7 @@ function Invoke-JfMain {
             Latest       = [bool]$Latest
             Browse       = [bool]$Browse
             Download     = [bool]$Download
-            Quality      = $Quality
+            Bitrate      = $bitrate
             ResumeMode   = if ($Resume) { $Resume } else { $script:Jf.Config.ResumeMode }
             NoSync       = [bool]$NoSync
         }
@@ -1540,10 +4421,14 @@ function Invoke-JfMain {
             Invoke-JfLogin
         }
         $null = Confirm-JfSession
-        $s = $script:Jf.Style
-        Show-JfSuccess ("Signed in as {0}{1}{2} on {3}" -f $s.Bold, $script:Jf.UserName, ($s.Reset + $s.Green), $script:Jf.ServerUrl)
-        Show-JfToolStatus
-        Show-JfLine 'Browsing and playback arrive in milestones 2 and 3.'
+        if ($Login -and $modes -eq 0) {
+            # 'jf -Login' alone only signs in; it is also the first run, so show what was found.
+            Show-JfToolStatus
+            Show-JfLine 'Ready. Run jf to open the menu, or jf "show name" to search.'
+            return
+        }
+        Initialize-JfPicker
+        Invoke-JfNavigation -Start (Get-JfFirstScreen)
     }
     finally {
         try {
@@ -1570,6 +4455,7 @@ Initialize-JfState
 if ($MyInvocation.InvocationName -ne '.') {
     try {
         Invoke-JfMain @PSBoundParameters
+        exit 0   # otherwise fzf's exit code for Esc (130) would look like a failure of jf
     }
     catch {
         Show-JfFatal -ErrorRecord $_
