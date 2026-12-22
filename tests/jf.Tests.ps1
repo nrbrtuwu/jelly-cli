@@ -574,6 +574,15 @@ Describe 'README' {
         }
     }
 
+    It 'shows pictures that exist and have a description' {
+        $images = [regex]::Matches($readme, '!\[(?<text>[^\]]*)\]\((?<file>[^)]+)\)')
+        $images.Count | Should -BeGreaterThan 0
+        foreach ($image in $images) {
+            $image.Groups['text'].Value | Should -Not -BeNullOrEmpty
+            Join-Path "$PSScriptRoot/.." $image.Groups['file'].Value | Should -Exist
+        }
+    }
+
     It 'lists every config key with its default' {
         $config = Get-JfDefaultConfig
         foreach ($key in $config.Keys) {
@@ -794,6 +803,363 @@ Describe 'Picker' {
     It 'adds FzfExtraArgs last so they win' {
         $script:Jf.Config.FzfExtraArgs = @('--height=50%')
         (Get-JfFzfArgument -Prompt 'x' -Version '0.73.1')[-1] | Should -Be '--height=50%'
+    }
+}
+
+Describe 'Posters' {
+    BeforeAll {
+        # The same types that jf compiles in the background.
+        $types = Add-Type -TypeDefinition (Get-JfPosterSource) -PassThru
+        $sixelType = $types | Where-Object Name -EQ 'JfSixel'
+        $loaderType = $types | Where-Object Name -EQ 'JfPosterLoader'
+
+        function Get-TestPng {
+            # Builds a PNG whose rows use every filter in turn, as real encoders do.
+            param([int[][]]$Colour, [int]$Width, [int]$Height, [ValidateSet(3, 4)][int]$Channels = 3)
+            $raw = [System.IO.MemoryStream]::new()
+            $above = [int[]]::new($Width * $Channels)
+            for ($y = 0; $y -lt $Height; $y++) {
+                $row = [int[]]@(for ($x = 0; $x -lt $Width; $x++) {
+                        $Colour[($x + $y) % $Colour.Count]
+                        if ($Channels -eq 4) { 255 }
+                    })
+                $filter = $y % 5
+                $raw.WriteByte($filter)
+                for ($i = 0; $i -lt $row.Count; $i++) {
+                    $a = if ($i -ge $Channels) { $row[$i - $Channels] } else { 0 }
+                    $c = if ($i -ge $Channels) { $above[$i - $Channels] } else { 0 }
+                    $b = $above[$i]
+                    $guess = switch ($filter) {
+                        0 { 0 }
+                        1 { $a }
+                        2 { $b }
+                        3 { ($a + $b) -shr 1 }
+                        4 {
+                            $pa = [math]::Abs($b - $c); $pb = [math]::Abs($a - $c); $pc = [math]::Abs($a + $b - 2 * $c)
+                            if ($pa -le $pb -and $pa -le $pc) { $a } elseif ($pb -le $pc) { $b } else { $c }
+                        }
+                    }
+                    $raw.WriteByte(($row[$i] - $guess + 512) % 256)
+                }
+                $above = $row
+            }
+            $packed = [System.IO.MemoryStream]::new()
+            $zip = [System.IO.Compression.ZLibStream]::new($packed, [System.IO.Compression.CompressionMode]::Compress, $true)
+            $zip.Write($raw.ToArray())
+            $zip.Dispose()
+            $number = { param($n) $bytes = [BitConverter]::GetBytes([int]$n); [array]::Reverse($bytes); $bytes }
+            $data = $packed.ToArray()
+            $half = [int][math]::Floor($data.Count / 2)   # split, as large pictures are
+            $png = [System.Collections.Generic.List[byte]]::new([byte[]](137, 80, 78, 71, 13, 10, 26, 10))
+            $header = [byte[]](@(& $number $Width) + @(& $number $Height) + @(8, $(if ($Channels -eq 4) { 6 } else { 2 }), 0, 0, 0))
+            foreach ($chunk in @{ N = 'IHDR'; D = $header }, @{ N = 'IDAT'; D = $data[0..($half - 1)] }, @{ N = 'IDAT'; D = $data[$half..($data.Count - 1)] }, @{ N = 'IEND'; D = @() }) {
+                $png.AddRange([byte[]]@(& $number $chunk.D.Count))
+                $png.AddRange([System.Text.Encoding]::ASCII.GetBytes($chunk.N))
+                $png.AddRange([byte[]]@($chunk.D))
+                $png.AddRange([byte[]](0, 0, 0, 0))   # checksum, not read
+            }
+            , $png.ToArray()
+        }
+
+        function Read-TestSixel {
+            # Draws sixel text again: returns the colour of each pixel as 'r,g,b' in percent.
+            param([string]$Text)
+            $null = $Text -match '^\eP0;1;q"1;1;(\d+);(\d+)(.*)\e\\$'
+            $width, $height, $body = [int]$Matches[1], [int]$Matches[2], $Matches[3]
+            $pixels = [string[]]::new($width * $height)
+            $palette = @{}
+            $x = 0; $top = 0; $colour = ''
+            foreach ($m in [regex]::Matches($body, '#(\d+);2;(\d+;\d+;\d+)|#(\d+)|!(\d+)([?-~])|([?-~])|(\$)|(-)')) {
+                $g = $m.Groups
+                if ($g[2].Success) { $palette[$g[1].Value] = $g[2].Value -replace ';', ','; continue }
+                if ($g[3].Success) { $colour = $palette[$g[3].Value]; continue }
+                if ($g[7].Success) { $x = 0; continue }
+                if ($g[8].Success) { $x = 0; $top += 6; continue }
+                $run = if ($g[4].Success) { [int]$g[4].Value } else { 1 }
+                $bits = [int][char]($g[5].Value + $g[6].Value) - 63
+                for ($n = 0; $n -lt $run; $n++, $x++) {
+                    for ($k = 0; $k -lt 6; $k++) { if ($bits -band (1 -shl $k)) { $pixels[($top + $k) * $width + $x] = $colour } }
+                }
+            }
+            [pscustomobject]@{ Width = $width; Height = $height; Pixels = $pixels }
+        }
+
+        function Get-TestLayout {
+            param([string]$Kind = 'Poster', [int]$Width = 120, [int]$Height = 30)
+            $size = [pscustomobject]@{ Width = $Width; Height = $Height }
+            Mock Get-JfWindowSize { $size }.GetNewClosure()
+            Get-JfPosterLayout -Kind $Kind
+        }
+    }
+
+    BeforeEach {
+        Initialize-TestState
+        $script:Jf.FzfPath = 'fzf-for-test'
+        $script:Jf.FzfVersion = [version]'0.73.1'
+        $terminal = [pscustomobject]@{ Sixel = $true; CellWidth = 10; CellHeight = 20 }
+        $script:Jf.Poster = @{ Terminal = $terminal; Shell = $null; Compiling = $null; Type = $loaderType; Client = $null }
+    }
+
+    It 'draws every pixel in its own colour (<Channels> channels)' -ForEach @{ Channels = 3 }, @{ Channels = 4 } {
+        $colours = @(255, 0, 0), @(0, 0, 255), @(255, 255, 255), @(0, 0, 0)
+        $drawn = Read-TestSixel ($sixelType::Encode((Get-TestPng -Colour $colours -Width 13 -Height 20 -Channels $Channels)))
+        $drawn.Width, $drawn.Height | Should -Be 13, 20
+        $names = '100,0,0', '0,0,100', '100,100,100', '0,0,0'
+        $expected = for ($y = 0; $y -lt 20; $y++) { for ($x = 0; $x -lt 13; $x++) { $names[($x + $y) % 4] } }
+        $drawn.Pixels -join ' ' | Should -BeExactly ($expected -join ' ')
+    }
+
+    It 'stays within 255 colours and close to the original in a colourful picture' {
+        $colours = for ($i = 0; $i -lt 600; $i++) { , @((($i * 37) % 256), (($i * 91) % 256), (($i * 53) % 256)) }
+        $text = $sixelType::Encode((Get-TestPng -Colour $colours -Width 40 -Height 40))
+        [regex]::Matches($text, '#\d+;2;').Count | Should -BeLessOrEqual 255
+        $drawn = Read-TestSixel $text
+        $drawn.Pixels -contains $null | Should -BeFalse
+        $average = ($drawn.Pixels | ForEach-Object { [int]$_.Split(',')[0] } | Measure-Object -Average).Average
+        $average | Should -BeGreaterThan 45
+        $average | Should -BeLessThan 55
+    }
+
+    It 'refuses a file that is not a picture it can read' {
+        { $sixelType::Encode([byte[]]::new(60)) } | Should -Throw
+    }
+
+    It 'reads what the terminal says about itself: <Reply>' -ForEach @(
+        @{ Reply = '[6;20;10t|[?61;4;6;7;52c'; Sixel = $true; Cell = '10x20' }
+        @{ Reply = '[6;32;15t|[?62;22;4c'; Sixel = $true; Cell = '15x32' }
+        @{ Reply = '[?61;6;7;14;22;42c'; Sixel = $false; Cell = '10x20' }
+        @{ Reply = '[6;0;0t|[?1;2c'; Sixel = $false; Cell = '10x20' }
+        @{ Reply = ''; Sixel = $false; Cell = '10x20' }
+    ) {
+        $info = ConvertFrom-JfTerminalReply ($Reply -replace '\|?\[', "$([char]27)[")
+        $info.Sixel | Should -Be $Sixel
+        "$($info.CellWidth)x$($info.CellHeight)" | Should -Be $Cell
+    }
+
+    It 'fits the image into the pane fzf will draw' {
+        # Measured in fzf: a window of 120x30 has a preview pane of 47x19.
+        $poster = Get-TestLayout
+        $poster.Rows, $poster.Columns, $poster.TextWidth | Should -Be 14, 19, 26
+        $still = Get-TestLayout -Kind 'Still'
+        $still.Rows, $still.Columns | Should -Be 9, 32
+        foreach ($kind in 'Poster', 'Still') {
+            foreach ($size in @(100, 24), @(120, 60), @(250, 70), @(100, 90)) {
+                $layout = Get-TestLayout -Kind $kind -Width $size[0] -Height $size[1]
+                $layout.Columns | Should -BeLessOrEqual ([math]::Floor(($size[0] - 5) * 0.45) - 4)
+                $layout.Rows | Should -BeLessOrEqual ([math]::Floor(($size[1] - 1) * 0.8) - 9)
+            }
+        }
+    }
+
+    It 'shows no image when <Case>' -ForEach @(
+        @{ Case = 'the window is narrow'; Width = 90; Height = 40 }
+        @{ Case = 'the window is low'; Width = 150; Height = 20 }
+    ) {
+        Get-TestLayout -Width $Width -Height $Height | Should -BeNullOrEmpty
+    }
+
+    It 'shows no image when posters are off, or the terminal or fzf cannot' {
+        $script:Jf.Config.ShowPosters = $false
+        Get-TestLayout | Should -BeNullOrEmpty
+        (Get-JfImageQuery).enableImages | Should -BeFalse
+        $script:Jf.Config.ShowPosters = $true
+        (Get-JfImageQuery).enableImageTypes | Should -Be 'Primary'
+        $script:Jf.Poster = $null
+        Mock Get-JfTerminalInfo { [pscustomobject]@{ Sixel = $false; CellWidth = 10; CellHeight = 20 } }
+        Get-TestLayout | Should -BeNullOrEmpty
+        Get-TestLayout | Should -BeNullOrEmpty
+        Should -Invoke Get-JfTerminalInfo -Times 1 -Exactly
+        $script:Jf.Poster = $null
+        $script:Jf.FzfVersion = [version]'0.65'
+        Get-TestLayout | Should -BeNullOrEmpty
+        Should -Invoke Get-JfTerminalInfo -Times 1 -Exactly
+    }
+
+    It 'compiles in the background once, and gives up quietly if that fails' {
+        Mock Get-JfTerminalInfo { [pscustomobject]@{ Sixel = $true; CellWidth = 10; CellHeight = 20 } }
+        $script:Jf.Poster = $null
+        Test-JfPoster | Should -BeTrue
+        $script:Jf.Poster.Type.Name | Should -Be 'JfPosterLoader'
+        Mock Get-JfPosterSource { 'this is not C#' }
+        $script:Jf.Poster = $null
+        Test-JfPoster | Should -BeFalse
+        Test-JfPoster | Should -BeFalse
+    }
+
+    It 'picks the image: <Case>' -ForEach @(
+        @{ Case = 'movie'; Kind = 'Poster'; Item = @{ Id = 'm'; Type = 'Movie'; ImageTags = @{ Primary = 't1' } }; Expected = 'm t1' }
+        @{ Case = 'episode in a mixed list'; Kind = 'Poster'; Item = @{ Id = 'e'; Type = 'Episode'; ImageTags = @{ Primary = 't1' }; SeriesId = 's'; SeriesPrimaryImageTag = 't2' }; Expected = 's t2' }
+        @{ Case = 'episode of a series without a poster'; Kind = 'Poster'; Item = @{ Id = 'e'; Type = 'Episode'; ImageTags = @{ Primary = 't1' }; SeriesId = 's' }; Expected = 'e t1' }
+        @{ Case = 'episode in its season'; Kind = 'Still'; Item = @{ Id = 'e'; Type = 'Episode'; ImageTags = @{ Primary = 't1' }; SeriesId = 's'; SeriesPrimaryImageTag = 't2' }; Expected = 'e t1' }
+        @{ Case = 'episode without a scene'; Kind = 'Still'; Item = @{ Id = 'e'; Type = 'Episode'; ImageTags = @{}; SeriesId = 's'; SeriesPrimaryImageTag = 't2' }; Expected = '' }
+        @{ Case = 'season without a poster'; Kind = 'Poster'; Item = @{ Id = 'x'; Type = 'Season'; ImageTags = @{}; SeriesId = 's'; SeriesPrimaryImageTag = 't2' }; Expected = 's t2' }
+        @{ Case = 'nothing at all'; Kind = 'Poster'; Item = @{ Id = 'm'; Type = 'Movie' }; Expected = '' }
+    ) {
+        $url = Get-JfPosterUrl -Item ([pscustomobject]$Item) -Layout (Get-TestLayout -Kind $Kind)
+        if (-not $Expected) { $url | Should -BeExactly ''; return }
+        $id, $tag = $Expected.Split(' ')
+        $url | Should -BeLike "https://jf.example.test/jellyfin/Items/$id/Images/Primary``?*"
+        $url | Should -Match "[?&]tag=$tag(&|$)"
+        $url | Should -Match '[?&]format=Png'
+        $url | Should -Not -Match $script:Jf.Token
+    }
+
+    It 'wraps "<Text>" at <Width>' -ForEach @(
+        @{ Text = 'one two three'; Width = 8; Expected = 'one two|three' }
+        @{ Text = 'abcdefghij kl'; Width = 4; Expected = 'abcd|efgh|ij|kl' }
+        @{ Text = ''; Width = 5; Expected = '' }
+    ) {
+        @(Split-JfText -Text $Text -Width $Width) -join '|' | Should -BeExactly $Expected
+    }
+
+    It 'puts the facts beside a poster, and everything below a still' {
+        $esc = [char]27
+        $text = "$esc[1mA film with quite a long title (2019)$esc[0m`n20m`n`nFirst.`n`nSecond."
+        $layout = Get-TestLayout
+        $lines = (Format-JfPosterText -Text $text -Layout $layout).Split("`n")
+        $margin = ' ' * ($layout.Columns + 2)
+        $lines[0] | Should -BeExactly "$margin$esc[1mA film with quite a long$esc[0m"
+        $lines[1] | Should -BeExactly "$margin$esc[1mtitle (2019)$esc[0m"
+        $lines[2] | Should -BeExactly "${margin}20m"
+        $lines[3..($layout.Rows - 1)] -join '' | Should -BeExactly ''
+        $lines[$layout.Rows..($lines.Count - 1)] | Should -Be ' ', 'First.', '', 'Second.'
+
+        $layout = Get-TestLayout -Kind 'Still'
+        $lines = (Format-JfPosterText -Text $text -Layout $layout).Split("`n")
+        $lines[0..($layout.Rows - 1)] -join '' | Should -BeExactly ''
+        $lines[$layout.Rows] | Should -BeExactly ' '
+        $lines[($layout.Rows + 1)..($lines.Count - 1)] -join "`n" | Should -BeExactly $text
+    }
+
+    It 'keeps the image in place while the text scrolls, and lets fzf hear about new posters' {
+        $with = @(Get-JfFzfArgument -Prompt 'x' -Preview -PosterRows 14 -Version '0.73.1')
+        $with | Should -Contain '--listen=fzf.sock'
+        ($with | Where-Object { $_ -like '--preview-window=*' }) | Should -BeLike '--preview-window=right,45%,wrap-word,noinfo,~15,<40(*'
+        ($with | Where-Object { $_ -like '--preview=*' }) | Should -Match 'now'
+        $without = @(Get-JfFzfArgument -Prompt 'x' -Preview -Version '0.73.1') -join ' '
+        $without | Should -Not -Match 'listen|noinfo|~|now'
+    }
+
+    Context 'loading' {
+        BeforeAll {
+            $script:png = Get-TestPng -Colour @(255, 0, 0), @(0, 255, 0) -Width 20 -Height 30
+            $web = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $web.Start()
+            $port = $web.LocalEndpoint.Port
+            $asked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+            $webJob = Start-ThreadJob -ScriptBlock {
+                $web = $using:web; $png = $using:png; $asked = $using:asked
+                while ($true) {
+                    try { $client = $web.AcceptTcpClient() } catch { return }
+                    try {
+                        $stream = $client.GetStream()
+                        $reader = [System.IO.StreamReader]::new($stream)
+                        $id = $reader.ReadLine().Split('/')[2]
+                        while ($reader.ReadLine()) { $null = 0 }
+                        $asked.Enqueue($id)
+                        $code = if ($id -like 'gone*') { '404 Not Found' } else { '200 OK' }
+                        $body = if ($id -like 'gone*') { [byte[]]::new(0) } elseif ($id -like 'odd*') { [byte[]]::new(50) } else { $png }
+                        $head = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $code`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n")
+                        $stream.Write($head, 0, $head.Length)
+                        $stream.Write($body, 0, $body.Length)
+                    }
+                    catch { $null = $_ }
+                    $client.Dispose()
+                }
+            }
+            function Wait-Test { param([scriptblock]$Until) for ($i = 0; $i -lt 200 -and -not (& $Until); $i++) { Start-Sleep -Milliseconds 20 }; & $Until }
+        }
+        AfterAll {
+            $web.Stop()
+            $webJob | Remove-Job -Force
+        }
+        BeforeEach {
+            $script:Jf.Poster.Client = Get-JfHttpClient
+            $folder = New-JfTempFolder
+            $asked.Clear()
+            $run = [guid]::NewGuid().ToString('N')   # the loader remembers posters by address
+            0..39 | ForEach-Object { [System.IO.File]::WriteAllText("$folder/$_.txt", "a`nb`n `nabout $_") }
+            $layout = [pscustomobject]@{ Rows = 2 }
+            function Get-TestUrl { param([string[]]$Id) foreach ($i in $Id) { if ($i) { "http://127.0.0.1:$port/Items/$i/Images?$run" } else { '' } } }
+            function Test-Drawn { param([int]$Row) [System.IO.File]::ReadAllText("$folder/$Row.txt").Contains("$([char]27)P0;1;q") }
+        }
+        AfterEach {
+            Remove-Item -LiteralPath $folder -Recurse -Force
+        }
+
+        It 'loads around the cursor, follows it, and tells fzf when the shown one is ready' {
+            $ear = [System.Net.Sockets.Socket]::new('Unix', 'Stream', 'Unspecified')
+            $ear.Bind([System.Net.Sockets.UnixDomainSocketEndPoint]::new([System.IO.Path]::Combine($folder, 'fzf.sock')))
+            $ear.Listen(10)
+            $ear.ReceiveTimeout = 5000
+            [System.IO.File]::WriteAllText("$folder/now", "0`r`n")
+            $loader = Open-JfPosterLoader -Folder $folder -Url (Get-TestUrl (0..39)) -Layout $layout -First 0
+            try {
+                foreach ($row in 0, 30) {
+                    if ($row) { [System.IO.File]::WriteAllText("$folder/now", "$row`r`n") }
+                    $call = $ear.AcceptAsync()
+                    $call.Wait(5000) | Should -BeTrue
+                    $buffer = [byte[]]::new(500)
+                    $size = $call.Result.Receive($buffer)
+                    [System.Text.Encoding]::ASCII.GetString($buffer, 0, $size) | Should -BeLike 'POST /*refresh-preview'
+                    $null = $call.Result.Send([byte[]](79, 75))
+                    $call.Result.Dispose()
+                    Test-Drawn $row | Should -BeTrue
+                }
+                Wait-Test { (Test-Drawn 38) -and (Test-Drawn 28) } | Should -BeTrue
+            }
+            finally {
+                $loader.Dispose()
+                $ear.Dispose()
+            }
+            $lines = [System.IO.File]::ReadAllText("$folder/30.txt").Split("`n")
+            $lines.Count | Should -Be 4
+            $lines[0, 1, 3] | Should -Be 'a', 'b', 'about 30'
+            $lines[2] | Should -Match '^\e_G\e\[2A\eP0;1;q"1;1;20;30.*\e\\ $'
+            Test-Drawn 20 | Should -BeFalse
+            @($asked | Group-Object | Where-Object Count -GT 1).Count | Should -Be 0
+        }
+
+        It 'leaves the text alone when there is no usable image, and loads the rest' {
+            $loader = Open-JfPosterLoader -Folder $folder -Url (Get-TestUrl 'gone', '', 'odd', 'fine') -Layout $layout -First 0
+            try { Wait-Test { Test-Drawn 3 } | Should -BeTrue }
+            finally { $loader.Dispose() }
+            foreach ($i in 0..2) { [System.IO.File]::ReadAllText("$folder/$i.txt") | Should -BeExactly "a`nb`n `nabout $i" }
+        }
+
+        It 'has a poster ready at once the second time' {
+            $urls = @(Get-TestUrl 'again')
+            $loader = Open-JfPosterLoader -Folder $folder -Url $urls -Layout $layout -First 0
+            $null = Wait-Test { Test-Drawn 0 }
+            $loader.Dispose()
+            [System.IO.File]::WriteAllText("$folder/0.txt", "a`nb`n `nnew")
+            $loader = Open-JfPosterLoader -Folder $folder -Url $urls -Layout $layout -First 0
+            Test-Drawn 0 | Should -BeTrue
+            $loader.Dispose()
+            @($asked).Count | Should -Be 1
+        }
+
+        It 'works through the menu, and cleans up' {
+            Mock Get-JfWindowSize { [pscustomobject]@{ Width = 120; Height = 30 } }
+            Mock Invoke-JfFzf {
+                $script:menuFolder = $Folder
+                $script:menuArguments = $Argument
+                for ($i = 0; $i -lt 200 -and -not [System.IO.File]::ReadAllText("$Folder/0.txt").Contains('P0;1;q'); $i++) { Start-Sleep -Milliseconds 20 }
+                $script:menuText = 0, 1 | ForEach-Object { [System.IO.File]::ReadAllText("$Folder/$_.txt") }
+                [pscustomobject]@{ ExitCode = 130; Line = @() }
+            }
+            $script:Jf.ServerUrl = "http://127.0.0.1:$port"
+            $list = @([pscustomobject]@{ Id = "menu$run"; Type = 'Movie'; ImageTags = @{ Primary = 't' } }, [pscustomobject]@{ Id = 'none'; Type = 'Movie' })
+            $null = Select-JfItem -Items $list -Label { 'x' } -Preview { param($item) "about $($item.Id)" } -Image Poster
+            $script:menuText[0] | Should -Match '(?s)about.*menu.*\eP0;1;q'
+            $script:menuText[1] | Should -BeExactly 'about none'
+            $script:menuArguments | Should -Contain '--listen=fzf.sock'
+            Test-Path -LiteralPath $script:menuFolder | Should -BeFalse
+
+            Mock Invoke-JfFzf { $script:menuArguments = $Argument; [pscustomobject]@{ ExitCode = 130; Line = @() } }
+            $null = Select-JfItem -Items $list[1] -Label { 'x' } -Preview { 'text' } -Image Poster
+            $script:menuArguments | Should -Not -Contain '--listen=fzf.sock'
+        }
     }
 }
 
@@ -1172,6 +1538,7 @@ Describe 'Playing' {
         Mock Get-JfMpvPath { 'mpv' }
         Mock Get-JfMpvArgument { '--', 'https://jf.example.test/x' }
         Mock Get-JfPlaybackProblem { 'Because.' }
+        Mock Get-JfSegment { }
         Mock Start-JfMpv {
             $info = [System.Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
             foreach ($a in '-NoProfile', '-Command', "exit $exit") { $info.ArgumentList.Add($a) }
@@ -1364,6 +1731,7 @@ Describe 'Reporting to Jellyfin' {
         BeforeEach {
             Mock Get-JfMpvPath { 'mpv' }
             Mock Get-JfMpvArgument { '--', 'https://jf.example.test/x' }
+            Mock Get-JfSegment { }
             Mock Start-JfMpv { [System.Diagnostics.Process]::GetCurrentProcess() }
         }
 
@@ -1588,6 +1956,20 @@ Describe 'Episode order and ranges' {
             $script:finished = $false
             Show-JfPlayScreen $screen | Should -BeNullOrEmpty
             Should -Invoke Show-JfCountdown -Times 2 -Exactly
+        }
+
+        It 'asks if you are still watching after a number of episodes in a row' {
+            $script:Jf.Config.AutoplayNext = $true
+            $script:Jf.Config.StillWatchingAfter = 2
+            Mock Show-JfCountdown { $true }
+            $screen = Get-JfPlayScreen -Item $plain[0]
+            (Show-JfPlayScreen $screen).Stay | Should -BeTrue
+            $screen.InRow | Should -Be 1
+            $script:choose = 'Next:*'
+            (Show-JfPlayScreen $screen).Stay | Should -BeTrue
+            Should -Invoke Show-JfCountdown -Times 1 -Exactly
+            Should -Invoke Show-JfLine -Times 1 -Exactly -ParameterFilter { $Text -like 'Are you still watching?*' }
+            $screen.InRow | Should -Be 0   # an answer starts the count again
         }
 
         It 'counts down, and stops when a key is pressed' {
@@ -2006,10 +2388,39 @@ Describe 'Settings' {
     }
 
     It 'offers every preference of the config' {
-        $internal = 'ServerUrl', 'UserId', 'UserName', 'DeviceId', 'AccessToken', 'TokenProtection'
+        $internal = 'ServerUrl', 'UserId', 'UserName', 'DeviceId', 'AccessToken', 'TokenProtection', 'Volume'
         $expected = @((Get-JfDefaultConfig).Keys | Where-Object { $_ -notin $internal } | Sort-Object)
         @((Get-JfSettingList).Key | Where-Object { $_ } | Sort-Object) | Should -Be $expected
-        foreach ($setting in Get-JfSettingList) { Format-JfSetting $setting | Should -Not -BeNullOrEmpty }
+        foreach ($setting in Get-JfSettingList) {
+            Format-JfSetting $setting | Should -Not -BeNullOrEmpty
+            if ($setting.Key) { Get-JfSettingText $setting | Should -Not -BeNullOrEmpty -Because $setting.Text }
+            # The explanations have their own column in the desktop interface.
+            $setting.Help.Length | Should -BeIn (1..56) -Because $setting.Text
+        }
+        (Get-JfSettingList)[-1].Kind | Should -Be 'SignOut'
+        (Get-JfSettingList -For Lists).Key | Should -Not -Contain 'AccentColor'
+        (Get-JfSettingList -For Desktop).Key | Should -Not -Contain 'FzfExtraArgs'
+    }
+
+    It 'switches to the desktop interface at once, but not where it cannot work' {
+        $script:pickKey = 'Interface'
+        $script:Jf.Run.Query = 'old search'
+        Mock Select-JfItem { [pscustomobject]@{ Key = ''; Index = 1; Items = @($Items[1]) } } -ParameterFilter { $Prompt -eq 'Interface' }
+        Mock Get-JfDesktopProblem { 'No pictures here.' }
+        (Show-JfSettingScreen @{ Name = 'Settings' }).Stay | Should -BeTrue
+        $script:Jf.Config.Interface | Should -Be 'Lists'
+        Should -Invoke Show-JfWarning -Times 1 -Exactly
+        Mock Get-JfDesktopProblem { '' }
+        { Show-JfSettingScreen @{ Name = 'Settings' } } | Should -Throw -ExceptionType ([JfQuitException])
+        $script:Jf.NextInterface | Should -Be 'Desktop'
+        $script:Jf.Run.Query | Should -Be ''
+        (Read-JfConfig -Path $script:Jf.ConfigPath).Interface | Should -Be 'Desktop'
+    }
+
+    It 'applies a new quality to this run' {
+        $script:Jf.Run.Bitrate = 0L
+        Save-JfSetting -Key 'Quality' -Value '4M'
+        $script:Jf.Run.Bitrate | Should -Be 4000000
     }
 
     It 'flips a switch, applies it at once and saves it' {
@@ -2032,6 +2443,8 @@ Describe 'Settings' {
     It 'asks again until <Key> is valid: <Good>' -ForEach @(
         @{ Key = 'SyncIntervalSeconds'; Bad = '0', '99', 'x'; Good = '15'; Value = 15 }
         @{ Key = 'AutoplayCountdownSeconds'; Bad = '-1', '61'; Good = '0'; Value = 0 }
+        @{ Key = 'SubtitleSize'; Bad = '20', '400'; Good = '110%'; Value = 110 }
+        @{ Key = 'StillWatchingAfter'; Bad = @('51'); Good = '3'; Value = 3 }
         @{ Key = 'SubtitleLanguages'; Bad = 'hungarian', 'hun;eng'; Good = 'hun, en, pt-BR'; Value = 'hun,en,pt-BR' }
         @{ Key = 'MpvPath'; Bad = @('C:\no\such\mpv.exe'); Good = [Environment]::ProcessPath; Value = [Environment]::ProcessPath }
         @{ Key = 'DownloadDir'; Bad = @(); Good = 'D:\Films'; Value = 'D:\Films' }
@@ -2130,6 +2543,193 @@ Describe 'Settings' {
     }
 }
 
+Describe 'Skipping intros and credits' {
+    BeforeEach {
+        Initialize-TestState
+        $item = [pscustomobject]@{ Id = 'i1'; Type = 'Episode'; Name = 'Pilot' }
+        $script:commands = [System.Collections.Generic.List[string]]::new()
+        Mock Send-JfMpvCommand { $script:commands.Add(($Command -join ' ')); $true }
+        function Get-TestPart { param([string]$Mode = 'Ask', [int]$From = 100, [int]$To = 160, [string]$Name = 'intro') [pscustomobject]@{ Name = $Name; Mode = $Mode; Start = $From * 10000000L; End = $To * 10000000L; Done = $false } }
+        function Get-TestSkip { param([object[]]$Part) @{ Segments = $Part; Current = $null; Clock = $null; HasKey = $false } }
+        # Has mpv report a position, as it does many times a second.
+        function Send-TestPosition {
+            param([double]$Second)
+            Update-JfPlayerState -State $state -Line ('{"event":"property-change","name":"time-pos","data":' + $Second.ToString([cultureinfo]::InvariantCulture) + '}')
+            Sync-JfSkip -Ipc @{} -State $state -Skip $skip
+        }
+        $state = Get-JfPlayerState
+    }
+
+    It 'reads the parts from the server, in order, with the setting of each' {
+        Mock Invoke-JfApi {
+            [pscustomobject]@{ Items = @(
+                    [pscustomobject]@{ Type = 'Outro'; StartTicks = 9000000000; EndTicks = 99000000000 }
+                    [pscustomobject]@{ Type = 'Intro'; StartTicks = 1000000000; EndTicks = 1600000000 }
+                    [pscustomobject]@{ Type = 'Recap'; StartTicks = 0; EndTicks = 900000000 }
+                    [pscustomobject]@{ Type = 'Commercial'; StartTicks = 2000000000; EndTicks = 3000000000 }
+                    [pscustomobject]@{ Type = 'Intro'; StartTicks = 4000000000; EndTicks = 4010000000 }
+                )
+            }
+        }
+        $script:Jf.Config.SkipIntro = 'Auto'
+        $script:Jf.Config.SkipRecap = 'Off'
+        $parts = @(Get-JfSegment -Item $item -RunTime 10000000000)
+        $parts.Name | Should -Be @('intro', 'credits')
+        $parts.Mode | Should -Be @('Auto', 'Ask')
+        $parts[1].End | Should -Be 10000000000   # never past the end of the file
+    }
+
+    It 'does not ask the server when nothing should be skipped, and plays on when asking fails' {
+        Mock Invoke-JfApi { throw [JfException]::new('Not found.', 404) }
+        @(Get-JfSegment -Item $item).Count | Should -Be 0
+        Should -Invoke Invoke-JfApi -Times 1 -Exactly
+        foreach ($key in 'SkipIntro', 'SkipRecap', 'SkipCredits') { $script:Jf.Config[$key] = 'Off' }
+        @(Get-JfSegment -Item $item).Count | Should -Be 0
+        Should -Invoke Invoke-JfApi -Times 1 -Exactly
+    }
+
+    It 'skips by itself once, and shows the button to someone who goes back' {
+        $skip = Get-TestSkip (Get-TestPart -Mode Auto)
+        Send-TestPosition 99
+        $script:commands.Count | Should -Be 0
+        Send-TestPosition 100.2
+        $script:commands | Should -Be @('seek 160 absolute+exact', 'show-text Skipped the intro 2000')
+        $state.Position | Should -Be 1600000000
+        Send-TestPosition 100.3   # still on its way when jf skipped
+        $state.Position | Should -Be 1600000000
+        Send-TestPosition 160.1
+        $script:commands.Count | Should -Be 2
+        $state.SkipClock = $null   # three seconds later
+        Send-TestPosition 120
+        @($script:commands -like 'seek*').Count | Should -Be 1
+        @($script:commands -like 'osd-overlay 1 ass-events*Skip intro*Enter*').Count | Should -Be 1
+    }
+
+    It 'shows a button and skips on Enter' {
+        $skip = Get-TestSkip (Get-TestPart)
+        Send-TestPosition 101
+        Send-TestPosition 102
+        @($script:commands -like 'seek*').Count | Should -Be 0
+        @($script:commands -like 'define-section jf-skip ENTER*').Count | Should -Be 1
+        @($script:commands -like 'enable-section jf-skip').Count | Should -Be 1
+        $script:commands.Clear()
+        Update-JfPlayerState -State $state -Line '{"event":"client-message","args":["jf-skip"]}'
+        Send-TestPosition 103
+        $script:commands | Should -Be @('seek 160 absolute+exact', 'show-text Skipped the intro 2000', 'disable-section jf-skip', 'osd-overlay 1 none ')
+    }
+
+    It 'hides the button after ten seconds, but Enter works until the part ends' {
+        $skip = Get-TestSkip (Get-TestPart)
+        Send-TestPosition 101
+        $skip.Clock = [pscustomobject]@{ ElapsedMilliseconds = 10001 }
+        $script:commands.Clear()
+        Send-TestPosition 112
+        $script:commands | Should -Be @('osd-overlay 1 none ')
+        Send-TestPosition 161
+        $script:commands[1] | Should -Be 'disable-section jf-skip'
+        $script:commands.Count | Should -Be 2
+    }
+
+    It 'goes from a skipped recap straight into the intro' {
+        $skip = Get-TestSkip (Get-TestPart -Mode Auto -From 0 -To 121 -Name 'recap'), (Get-TestPart -Mode Auto -From 117 -To 144)
+        Send-TestPosition 0.1
+        Send-TestPosition 121
+        @($script:commands -like 'seek*') | Should -Be @('seek 121 absolute+exact', 'seek 144 absolute+exact')
+    }
+
+    It 'counts an episode as finished when its credits are skipped to the end' {
+        $skip = Get-TestSkip (Get-TestPart -Mode Auto -From 3230 -To 3971 -Name 'credits')
+        Send-TestPosition 3231   # 81%, too early for Jellyfin's own rule
+        Update-JfPlayerState -State $state -Line '{"event":"end-file","reason":"eof"}'
+        $end = Get-JfStopPosition -State $state -RunTime 39710000000
+        $end.Finished | Should -BeTrue
+        $end.EndedEarly | Should -BeFalse
+    }
+}
+
+Describe 'Settings for the player' {
+    BeforeEach {
+        Initialize-TestState
+        $script:Jf.Run = @{ ResumeMode = 'Ask'; Bitrate = 0L }
+        $script:Jf.ConfigPath = Join-Path $TestDrive ("player-{0}.json" -f [guid]::NewGuid().ToString('N'))
+        Mock Get-JfCaFile { 'ca.pem' }   # the real one writes a file
+        $item = [pscustomobject]@{ Id = 'i1'; Type = 'Movie'; Name = 'Film' }
+        $playback = [pscustomobject]@{ Url = 'https://jf.example.test/x'; Subtitles = @('--sid=2') }
+    }
+
+    It 'adds nothing to mpv by default' {
+        @(Get-JfMpvArgument -Item $item -Playback $playback) -match '^--(fullscreen|volume|sub-scale|sid=no)' | Should -BeNullOrEmpty
+    }
+
+    It 'passes them on to mpv, in any culture' {
+        $script:Jf.Config.Fullscreen = $true
+        $script:Jf.Config.ShowSubtitles = $false
+        $script:Jf.Config.SubtitleSize = 125
+        $script:Jf.Config.Volume = 60
+        $before = [cultureinfo]::CurrentCulture
+        try {
+            [cultureinfo]::CurrentCulture = 'hu-HU'
+            $arguments = @(Get-JfMpvArgument -Item $item -Playback $playback)
+        }
+        finally { [cultureinfo]::CurrentCulture = $before }
+        foreach ($one in '--fullscreen=yes', '--sub-scale=1.25', '--volume=60', '--sid=no') { $arguments | Should -Contain $one }
+        $arguments.IndexOf('--sid=no') | Should -BeGreaterThan $arguments.IndexOf('--sid=2')
+        $script:Jf.Config.RememberVolume = $false
+        @(Get-JfMpvArgument -Item $item -Playback $playback) -match '^--volume' | Should -BeNullOrEmpty
+    }
+
+    It 'keeps the volume only if it was changed, and leaves other settings in the file alone' {
+        Save-JfConfig -Config $script:Jf.Config -Path $script:Jf.ConfigPath
+        $other = Read-JfConfig -Path $script:Jf.ConfigPath
+        $other.AutoplayNext = $true   # changed in another window meanwhile
+        Save-JfConfig -Config $other -Path $script:Jf.ConfigPath
+        $state = Get-JfPlayerState
+        Save-JfVolume -State $state
+        Update-JfPlayerState -State $state -Line '{"event":"property-change","name":"volume","data":100.0}'
+        Save-JfVolume -State $state
+        (Read-JfConfig -Path $script:Jf.ConfigPath).Volume | Should -Be -1
+        Update-JfPlayerState -State $state -Line '{"event":"property-change","name":"volume","data":61.6}'
+        Save-JfVolume -State $state
+        $saved = Read-JfConfig -Path $script:Jf.ConfigPath
+        $saved.Volume | Should -Be 62
+        $saved.AutoplayNext | Should -BeTrue
+    }
+
+    It 'replaces impossible values from the config file and says so' {
+        Mock Show-JfWarning { }
+        $config = Get-JfDefaultConfig
+        $config.SkipIntro = 'Sometimes'
+        $config.SubtitleSize = 5
+        $config.Quality = 'fast'
+        $config.AccentColor = 'purple'
+        Confirm-JfConfig -Config $config
+        $config.SkipIntro | Should -Be 'Ask'
+        $config.SubtitleSize | Should -Be 100
+        $config.Quality | Should -Be 'original'
+        $config.AccentColor | Should -Be 'purple'
+        Should -Invoke Show-JfWarning -Times 3 -Exactly
+        $config.Quality = '3M'
+        Confirm-JfConfig -Config $config
+        $config.Quality | Should -Be '3M'
+        Get-JfSettingText (Get-JfSettingList | Where-Object Key -EQ 'Quality') -Value '3M' | Should -Be '3 Mbit/s'
+    }
+
+    It 'hides the description and picture of an unwatched episode only' {
+        $script:Jf.Config.HideSpoilers = $true
+        $layout = [pscustomobject]@{ Kind = 'Still'; MaxWidth = 100; MaxHeight = 100 }
+        $data = @{ Id = 'e1'; Type = 'Episode'; Name = 'Pilot'; Overview = 'The butler did it.'; SeriesId = 's1'; SeriesPrimaryImageTag = 'ts'; ImageTags = [pscustomobject]@{ Primary = 'te' } }
+        $new = [pscustomobject]$data
+        $seen = [pscustomobject]($data + @{ UserData = [pscustomobject]@{ Played = $true } })
+        Get-JfPreviewText $new | Should -Not -Match 'butler'
+        Get-JfPreviewText $new | Should -Match 'is hidden until'
+        Get-JfPosterUrl -Item $new -Layout $layout | Should -Match '/Items/s1/'
+        Get-JfPreviewText $seen | Should -Match 'butler'
+        Get-JfPosterUrl -Item $seen -Layout $layout | Should -Match '/Items/e1/'
+        $script:Jf.Config.HideSpoilers = $false
+        Get-JfPreviewText $new | Should -Match 'butler'
+    }
+}
+
 Describe 'Complete runs against a mocked server' {
     BeforeEach {
         $saved = @{ Config = $env:JF_CONFIG; Server = $env:JF_SERVER; Token = $env:JF_TOKEN }
@@ -2158,6 +2758,63 @@ Describe 'Complete runs against a mocked server' {
         Should -Invoke Invoke-JfLogin -Times 0 -Exactly
         $script:menu | Should -Be @('Continue watching', 'Next up', 'Search', 'Browse library', 'Recently added', 'Settings', 'Quit')
         (Read-JfConfig -Path $env:JF_CONFIG).UserId | Should -Be 'user-1'
+    }
+
+    Context 'with the desktop interface' {
+        BeforeEach {
+            $config = Read-JfConfig -Path $env:JF_CONFIG
+            $config.Interface = 'Desktop'
+            Save-JfConfig -Config $config -Path $env:JF_CONFIG
+            Mock Get-JfDesktopProblem { '' }
+            Mock Invoke-JfNavigation { }
+        }
+
+        It 'hands over to it, with a search or without' {
+            $null = Invoke-JfMain 6>&1
+            $script:Jf.NextInterface | Should -Be 'Desktop'
+            $null = Invoke-JfMain -Query 'one', 'piece' 6>&1
+            $script:Jf.NextInterface | Should -Be 'Desktop'
+            $script:Jf.Run.Query | Should -Be 'one piece'
+            Should -Invoke Invoke-JfNavigation -Times 0
+        }
+
+        It 'uses the lists for <Name>' -ForEach @(
+            @{ Name = '-Continue'; Option = @{ Continue = $true } }, @{ Name = '-Trace'; Option = @{ Trace = $true } }
+            @{ Name = '-Interface Lists'; Option = @{ Interface = 'Lists' } }
+        ) {
+            $null = Invoke-JfMain @Option 6>&1
+            $script:Jf.NextInterface | Should -Be ''
+            Should -Invoke Invoke-JfNavigation -Times 1 -Exactly
+        }
+
+        It 'falls back to the lists where it cannot work' {
+            Mock Get-JfDesktopProblem { 'No pictures here.' }
+            Mock Show-JfWarning { }
+            $null = Invoke-JfMain 6>&1
+            $script:Jf.NextInterface | Should -Be ''
+            Should -Invoke Show-JfWarning -Times 1 -Exactly -ParameterFilter { $Text -like 'No pictures here.*lists instead.' }
+        }
+
+        It 'refuses -Interface Desktop together with an option for the lists' {
+            { Invoke-JfMain -Interface Desktop -NextUp } | Should -Throw '*cannot be combined with -NextUp*'
+        }
+
+        It 'passes on the options that both need' {
+            $option = Get-JfInterfaceOption -Bound @{ Quality = '4M'; NoSync = $true; Interface = 'Desktop'; Server = 'x' }
+            @($option.Keys | Sort-Object) | Should -Be @('NoSync', 'Quality')
+        }
+    }
+
+    It 'takes the quality from the settings, unless -Quality or -Download is given' {
+        $config = Read-JfConfig -Path $env:JF_CONFIG
+        $config.Quality = '2M'
+        Save-JfConfig -Config $config -Path $env:JF_CONFIG
+        Mock Invoke-JfNavigation { }
+        foreach ($case in @(@{ Option = @{}; Bits = 2000000 }, @{ Option = @{ Quality = 'original' }; Bits = 0 }, @{ Option = @{ Quality = '4M' }; Bits = 4000000 }, @{ Option = @{ Download = $true }; Bits = 0 })) {
+            $option = $case.Option
+            $null = Invoke-JfMain @option 6>&1
+            $script:Jf.Run.Bitrate | Should -Be $case.Bits
+        }
     }
 
     It '-Login alone signs in, reports the tools and stops' {

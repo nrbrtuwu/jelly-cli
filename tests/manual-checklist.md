@@ -2,6 +2,12 @@
 
 Checks against a real Jellyfin server. Run them from the folder with `jf.ps1`, and replace the names with something from your library.
 
+## Installing
+
+- [ ] **Install:** run `powershell -ExecutionPolicy Bypass -File .\install.ps1`. Every line says "ok", and `jf` starts in a new tab from any folder.
+- [ ] **Choosing the look:** the installer asks for lists or desktop. `jf` opens with the one you chose. Run it again and press `Enter`: the choice stays.
+- [ ] **Uninstall:** run `.\install.ps1 -Uninstall`. `jf` is not recognized in a new tab. Install it again afterwards.
+
 ## Signing in
 
 - [ ] **Quick Connect:** run `.\jf.ps1 -Login`, choose 1 and approve the code in another app. It says "Signed in as ...".
@@ -17,6 +23,23 @@ Checks against a real Jellyfin server. Run them from the folder with `jf.ps1`, a
 - [ ] **One season:** open a show with a single season. It goes straight to the episodes.
 - [ ] **Specials:** open a show with Specials. They are listed as "Specials", and disappear when "Show Specials" is off.
 
+- [ ] **Posters:** browse a library in a window about 120 characters wide. The poster appears beside the title and changes as you move, and nothing is left behind when you press `?`, open an item or go back.
+- [ ] **Scenes:** open an episode list. Each episode shows its own picture above the text.
+
+## Desktop interface
+
+- [ ] **Switching:** in Settings, change Interface to "desktop, with posters". The pages open at once, and `jf` in a new tab opens them too. Change it back in the Settings tab: the lists open.
+- [ ] **Once:** `jf -i Desktop` and `jf -i Lists` work whatever the setting is.
+- [ ] **Settings tab:** change a switch, a choice and a text. The lists show the same values.
+- [ ] **Home:** run `jf -i Desktop` in a window of about 120 by 30. The rows match the Jellyfin home page, and the posters fill in within a second or two.
+- [ ] **Moving:** hold an arrow key down in a library. The page keeps up, and nothing is left behind.
+- [ ] **Search:** press `/` and type part of a title. The results appear when you pause.
+- [ ] **Mouse:** click a poster and a tab, and turn the wheel.
+- [ ] **Watched toggle:** press `Ctrl+W` twice on a movie under "Recently Added". Only that movie changes, and it stays in place.
+- [ ] **Playing:** play an episode to the end. It offers the next one, and the home page is up to date afterwards.
+- [ ] **Resizing:** make the window larger, smaller and very small. The page adapts, or asks for a larger window.
+- [ ] **Quitting:** press `Ctrl+Q`. The terminal looks as it did before.
+
 ## Playing
 
 - [ ] **Resume, Ask:** play something you are partway through. It offers "Resume from ...".
@@ -28,6 +51,12 @@ Checks against a real Jellyfin server. Run them from the folder with `jf.ps1`, a
 - [ ] **Ctrl+C:** press it in the terminal while something plays. mpv closes and the menu opens.
 - [ ] **`-NoSync`:** play a few minutes with it. The web page shows no change.
 - [ ] **`-Quality 2M`:** the dashboard shows the stream as transcoding.
+- [ ] **Skip button:** play an episode with an intro. The button appears when the intro starts, and `Enter` in mpv jumps to its end.
+- [ ] **Automatic skipping:** set intros and credits to "skip automatically". Both are skipped, and the episode shows as watched on the web page.
+- [ ] **Going back:** after a skipped intro, go back into it with the left arrow key. It plays.
+- [ ] **Volume:** change the volume in mpv, and play something else. It starts with the same volume.
+- [ ] **Subtitles off:** turn off "Show subtitles". mpv starts without them, and `j` turns them on.
+- [ ] **Hide spoilers:** turn it on. An unwatched episode shows no description and no scene.
 
 ## Moving on
 
