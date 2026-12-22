@@ -6,20 +6,26 @@
       - looks for PowerShell 7.4+, mpv and fzf, and offers to install only what is missing,
       - creates a small launcher, jf.cmd, in %USERPROFILE%\.local\bin,
       - adds that folder to your PATH if it is not there yet,
-      - adds jf to your PowerShell 7 profile, so Tab completes its options.
+      - adds jf to your PowerShell 7 profile, so Tab completes its options,
+      - asks which look jf should have: quick lists, or full-screen pages with posters.
     Nothing is installed without asking. Running it again is safe: do that after moving the
     folder, and jf points to the new place.
+.PARAMETER Interface
+    Lists or Desktop: chooses the look without asking. You can change it later in jf's Settings.
 .PARAMETER Uninstall
     Removes the launcher and the profile line. Programs, settings and downloads stay.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1
     Works in every shell, also before PowerShell 7 is installed.
 .EXAMPLE
+    .\install.ps1 -Interface Desktop
+    Does not ask which look you want.
+.EXAMPLE
     .\install.ps1 -Uninstall
     Removes the jf command again.
 #>
 # This file must keep working in Windows PowerShell 5.1: a new PC has nothing else.
-param([switch]$Uninstall)
+param([ValidateSet('Lists', 'Desktop')][string]$Interface, [switch]$Uninstall)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -123,6 +129,69 @@ function Install-Tool {
         elseif ($tool.Name -eq 'mpv') { Show-Line 'jf cannot play anything until mpv is installed.' -Kind Warning }
         else { Show-Line 'Without fzf, jf shows numbered lists instead of its menus.' -Kind Warning }
     }
+}
+
+function Get-SavedInterface {
+    <#
+    .SYNOPSIS
+        Returns the look that jf's settings have now: Lists or Desktop.
+    #>
+    . $script:JfScript
+    if ((Read-JfConfig)['Interface'] -eq 'Desktop') { 'Desktop' } else { 'Lists' }
+}
+
+function Save-Interface {
+    <#
+    .SYNOPSIS
+        Saves the look in jf's settings.
+    .DESCRIPTION
+        The parameter is not called Interface, because loading jf.ps1 resets the names of its own
+        parameters.
+    #>
+    param([Parameter(Mandatory)][string]$Choice)
+    . $script:JfScript
+    $config = Read-JfConfig
+    $config['Interface'] = $Choice
+    Save-JfConfig -Config $config
+}
+
+function Get-DesktopProblem {
+    <#
+    .SYNOPSIS
+        Says why this terminal cannot show the desktop look, or returns ''.
+    #>
+    . $script:JfScript
+    Get-JfDesktopProblem
+}
+
+function Select-Interface {
+    <#
+    .SYNOPSIS
+        Asks which look jf should have, and saves the answer. Enter keeps the current one.
+    #>
+    param([string]$Choice)
+    $current = Get-SavedInterface
+    if (-not $Choice) {
+        Show-Line ''
+        Show-Line 'jf has two looks:'
+        Show-Line '  1) Lists: quick menus that you filter by typing'
+        Show-Line "  2) Desktop: full-screen pages with posters, like Jellyfin's desktop app"
+    }
+    while (-not $Choice) {
+        try { $answer = [string](Read-Host "      Which one would you like? [$(if ($current -eq 'Desktop') { 2 } else { 1 })]") }
+        catch { $answer = '' }   # nobody to ask, for example with pwsh -NonInteractive
+        switch -Regex ($answer.Trim()) {
+            '^$' { $Choice = $current }
+            '^(1|l|lists?)$' { $Choice = 'Lists' }
+            '^(2|d|desktop)$' { $Choice = 'Desktop' }
+        }
+        if (-not $Choice) { Show-Line 'Please type 1 or 2.' -Kind Warning }
+    }
+    if ($Choice -ne $current) { Save-Interface -Choice $Choice }
+    Show-Line "look: $($Choice.ToLowerInvariant()). You can change it in jf, under Settings." -Kind Done
+    if ($Choice -ne 'Desktop') { return }
+    $problem = Get-DesktopProblem
+    if ($problem) { Show-Line "$problem Without that, jf shows the lists." -Kind Warning }
 }
 
 function Get-LauncherText {
@@ -311,7 +380,9 @@ function Install-Jf {
     .SYNOPSIS
         Runs every installation step.
     #>
-    Unblock-File -LiteralPath $script:JfScript   # a downloaded copy may not run otherwise
+    param([string]$Interface)
+    # Downloaded copies may not run otherwise.
+    Get-ChildItem -LiteralPath (Split-Path $script:JfScript) -Filter 'jf*.ps1' -File | Unblock-File
     Install-Tool
     Save-Launcher
     $folder = Split-Path $script:Launcher
@@ -324,6 +395,7 @@ function Install-Jf {
         $script:ExitCode = 1
         return
     }
+    Select-Interface -Choice $Interface
     Write-Output ''
     Write-Output "Done. $(if ($added) { 'Open a new terminal tab and type: jf' } else { 'Type: jf' })"
 }
@@ -351,7 +423,7 @@ function Invoke-Installer {
     .SYNOPSIS
         Checks the requirements, moves to PowerShell 7 if needed, and installs or uninstalls.
     #>
-    param([switch]$Uninstall)
+    param([string]$Interface, [switch]$Uninstall)
     if ($env:OS -ne 'Windows_NT') { throw 'install.ps1 only supports Windows. For Linux and macOS, see README.md.' }
     if (-not $Uninstall -and -not (Test-Path -LiteralPath $script:JfScript)) {
         throw "jf.ps1 is missing. It must be in the same folder as install.ps1: $PSScriptRoot"
@@ -366,17 +438,18 @@ function Invoke-Installer {
         if ($pwsh) {
             $arguments = @('-NoLogo', '-NoProfile', '-File', $PSCommandPath)
             if ($Uninstall) { $arguments += '-Uninstall' }
+            if ($Interface) { $arguments += '-Interface', $Interface }
             & $pwsh $arguments
             $script:ExitCode = $LASTEXITCODE
             return
         }
     }
-    if ($Uninstall) { Uninstall-Jf } else { Install-Jf }
+    if ($Uninstall) { Uninstall-Jf } else { Install-Jf -Interface $Interface }
 }
 
 # Run unless this file is being dot-sourced (tests do: . ./install.ps1).
 if ($MyInvocation.InvocationName -ne '.') {
-    try { Invoke-Installer -Uninstall:$Uninstall }
+    try { Invoke-Installer -Interface $Interface -Uninstall:$Uninstall }
     catch {
         Show-Line $_.Exception.Message -Kind Warning
         $script:ExitCode = 1

@@ -42,7 +42,7 @@ Describe 'install.ps1' -Skip:$notWindows {
         It 'has help with examples' {
             $help = Get-Help "$PSScriptRoot/../install.ps1" -Full
             $help.Synopsis | Should -BeLike 'Sets up jf*'
-            @($help.examples.example).Count | Should -Be 2
+            @($help.examples.example).Count | Should -Be 3
         }
     }
 
@@ -234,6 +234,71 @@ Describe 'install.ps1' -Skip:$notWindows {
         }
     }
 
+    Context 'choosing the look' {
+        BeforeEach {
+            $savedConfig = $env:JF_CONFIG
+            $env:JF_CONFIG = Join-Path $TestDrive "look-$([guid]::NewGuid().ToString('N'))\config.json"
+            $script:JfScript = (Resolve-Path "$PSScriptRoot/../jf.ps1").Path
+            Mock Get-DesktopProblem { '' }
+            function Get-TestLook { if (Test-Path -LiteralPath $env:JF_CONFIG) { (Get-Content -LiteralPath $env:JF_CONFIG -Raw | ConvertFrom-Json).Interface } else { 'no file' } }
+        }
+        AfterEach { $env:JF_CONFIG = $savedConfig }
+
+        It 'saves the answer "<Answer>" as <Look>' -ForEach @(
+            @{ Answer = '2'; Look = 'Desktop' }, @{ Answer = ' Desktop '; Look = 'Desktop' }, @{ Answer = 'd'; Look = 'Desktop' }
+            @{ Answer = '1'; Look = 'no file' }, @{ Answer = ''; Look = 'no file' }   # lists is what jf does anyway
+        ) {
+            Mock Read-Host { $Answer }
+            Select-Interface
+            Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like '*`[1`]' }
+            Get-TestLook | Should -Be $Look
+            $script:lines[-1] | Should -BeLike "look: $(if ($Look -eq 'Desktop') { 'desktop' } else { 'lists' }).*Settings*"
+        }
+
+        It 'offers the current look, keeps it on Enter, and leaves the other settings alone' {
+            $null = New-Item -ItemType Directory -Path (Split-Path $env:JF_CONFIG) -Force
+            Set-Content -LiteralPath $env:JF_CONFIG -Value '{ "ServerUrl": "https://jf.example.test", "Interface": "Desktop", "AutoplayNext": true, "Future": 7 }'
+            $before = Get-Content -LiteralPath $env:JF_CONFIG -Raw
+            Mock Read-Host { '' }
+            Select-Interface
+            Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like '*`[2`]' }
+            Get-Content -LiteralPath $env:JF_CONFIG -Raw | Should -BeExactly $before
+            Mock Read-Host { '1' }
+            Select-Interface
+            $after = Get-Content -LiteralPath $env:JF_CONFIG -Raw | ConvertFrom-Json
+            $after.Interface | Should -Be 'Lists'
+            $after.ServerUrl | Should -Be 'https://jf.example.test'
+            $after.AutoplayNext | Should -BeTrue
+            $after.Future | Should -Be 7
+        }
+
+        It 'asks again after something else' {
+            $script:answers = [System.Collections.Generic.Queue[string]]::new([string[]]('3', 'posters', '2'))
+            Mock Read-Host { $script:answers.Dequeue() }
+            Select-Interface
+            Should -Invoke Read-Host -Times 3 -Exactly
+            @($script:lines -eq 'Please type 1 or 2.').Count | Should -Be 2
+            Get-TestLook | Should -Be 'Desktop'
+        }
+
+        It 'does not ask with -Interface, and keeps the current look when nobody can answer' {
+            Mock Read-Host { throw 'PowerShell is in NonInteractive mode.' }
+            Select-Interface -Choice 'Desktop'
+            Should -Invoke Read-Host -Times 0 -Exactly
+            Select-Interface
+            Get-TestLook | Should -Be 'Desktop'
+        }
+
+        It 'says when this terminal cannot show pictures, but saves the choice' {
+            Mock Get-DesktopProblem { 'The desktop interface needs a terminal that can show images.' }
+            Select-Interface -Choice 'Desktop'
+            $script:lines[-1] | Should -BeLike '*can show images. Without that, jf shows the lists.'
+            Get-TestLook | Should -Be 'Desktop'
+            Select-Interface -Choice 'Lists'
+            Should -Invoke Get-DesktopProblem -Times 1 -Exactly
+        }
+    }
+
     Context 'the whole run' {
         It 'installs, repeats, follows a moved folder and uninstalls' {
             $env:USERPROFILE = "$TestDrive"
@@ -241,16 +306,23 @@ Describe 'install.ps1' -Skip:$notWindows {
             Mock Install-Tool { }
             Mock Get-ProfilePath { $file }
             Mock Add-UserPath { $true }
+            Mock Select-Interface { }
             foreach ($name in 'one', 'two') {
                 $script:JfScript = Join-Path $TestDrive "$name\jf.ps1"
                 $null = New-Item -ItemType Directory -Path (Split-Path $script:JfScript) -Force
                 Set-Content -LiteralPath $script:JfScript -Value 'param([Alias("v")][switch]$Version) if ($Version) { "jf-cli 9.9" }'
-                1..2 | ForEach-Object { Invoke-Installer | Should -Contain 'Done. Open a new terminal tab and type: jf' }
+                $mark = Join-Path $TestDrive "$name\jf-desktop.ps1:Zone.Identifier"
+                Set-Content -LiteralPath (Join-Path $TestDrive "$name\jf-desktop.ps1") -Value '1'
+                [IO.File]::WriteAllText($mark, "[ZoneTransfer]`r`nZoneId=3")   # as a browser marks downloads
+                1..2 | ForEach-Object { Invoke-Installer -Interface 'Desktop' | Should -Contain 'Done. Open a new terminal tab and type: jf' }
                 $script:ExitCode | Should -Be 0
+                [IO.File]::Exists($mark) | Should -BeFalse
                 [IO.File]::ReadAllText($script:Launcher) | Should -BeLike "*%USERPROFILE%\$name\jf.ps1*"
                 @(Get-Content -LiteralPath $file | Where-Object { $_ -like 'Set-Alias jf*' }) | Should -Be "Set-Alias jf '$($script:JfScript)'"
             }
+            Should -Invoke Select-Interface -Times 4 -Exactly -ParameterFilter { $Choice -eq 'Desktop' }
             $null = Invoke-Installer -Uninstall
+            Should -Invoke Select-Interface -Times 4 -Exactly
             Test-Path -LiteralPath $script:Launcher | Should -BeFalse
             Get-Content -LiteralPath $file -Raw | Should -BeNullOrEmpty
             Test-Path -LiteralPath $script:JfScript | Should -BeTrue

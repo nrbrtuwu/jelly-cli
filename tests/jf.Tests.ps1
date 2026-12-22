@@ -574,6 +574,15 @@ Describe 'README' {
         }
     }
 
+    It 'shows pictures that exist and have a description' {
+        $images = [regex]::Matches($readme, '!\[(?<text>[^\]]*)\]\((?<file>[^)]+)\)')
+        $images.Count | Should -BeGreaterThan 0
+        foreach ($image in $images) {
+            $image.Groups['text'].Value | Should -Not -BeNullOrEmpty
+            Join-Path "$PSScriptRoot/.." $image.Groups['file'].Value | Should -Exist
+        }
+    }
+
     It 'lists every config key with its default' {
         $config = Get-JfDefaultConfig
         foreach ($key in $config.Keys) {

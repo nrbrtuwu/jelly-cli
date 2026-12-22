@@ -5,6 +5,7 @@ Checks against a real Jellyfin server. Run them from the folder with `jf.ps1`, a
 ## Installing
 
 - [ ] **Install:** run `powershell -ExecutionPolicy Bypass -File .\install.ps1`. Every line says "ok", and `jf` starts in a new tab from any folder.
+- [ ] **Choosing the look:** the installer asks for lists or desktop. `jf` opens with the one you chose. Run it again and press `Enter`: the choice stays.
 - [ ] **Uninstall:** run `.\install.ps1 -Uninstall`. `jf` is not recognized in a new tab. Install it again afterwards.
 
 ## Signing in
