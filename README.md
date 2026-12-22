@@ -2,7 +2,9 @@
 
 Search your own Jellyfin server from the terminal, pick a show, season and episode (or a movie) with fzf, and play it in mpv. Resume points and watched state go back to Jellyfin, so your other devices stay in sync.
 
-`jf` is one PowerShell script, `jf.ps1`. It needs no PowerShell modules.
+It has two looks, which you choose in [Settings](#settings): fast lists with fzf, or full-screen pages with posters that look like [Jellyfin's desktop app](#desktop-interface).
+
+`jf` is a PowerShell script, `jf.ps1`; the second look is in `jf-desktop.ps1`. It needs no PowerShell modules.
 
 ```powershell
 jf                        # main menu
@@ -62,7 +64,7 @@ This works in any shell, also before PowerShell 7 is installed. It:
    winget install --id shinchiro.mpv --exact
    ```
 
-2. Put `jf.ps1` in a folder. Then add that folder to your PATH, or add this line to your profile (`notepad $PROFILE`):
+2. Put `jf.ps1` and `jf-desktop.ps1` in a folder. Then add that folder to your PATH, or add this line to your profile (`notepad $PROFILE`):
 
    ```powershell
    Set-Alias jf "C:\path\to\jf.ps1"
@@ -98,7 +100,8 @@ jf -Login
 | `-Season <number>` | `-s` | With a search: open this season (`0` = Specials) |
 | `-Episode <number or range>` | `-e` | With a search: play `5`, `5-8`, or `5-` (to the end) |
 | `-Download` | `-d` | Download instead of playing |
-| `-Quality <bitrate>` | `-q` | Play a converted stream, for example `4M` or `1500k` |
+| `-Interface <Lists\|Desktop>` | `-i` | Use this look for this run |
+| `-Quality <bitrate>` | `-q` | Play a converted stream, for example `4M` or `1500k`, or `original` |
 | `-Resume <Ask\|Always\|Never>` | `-rm` | Override the resume setting for this run |
 | `-NoSync` | `-ns` | Save no progress or watched state on the server |
 | `-Login` | `-li` | Sign in, even if a token is saved |
@@ -134,11 +137,11 @@ Type to filter a list.
 | `Ctrl+W` | series | Mark the whole series as watched (asks first) |
 | `Ctrl+D` | episodes, movies | Download |
 
-While something plays, `q` in mpv or `Ctrl+C` in the terminal stops it. A menu then offers the next episode, replay, the previous episode and more.
+While something plays, `q` in mpv or `Ctrl+C` in the terminal stops it. `Enter` in mpv [skips an intro or the credits](#skipping-intros-and-credits). A menu then offers the next episode, replay, the previous episode and more.
 
 ## Settings
 
-Change these under **Settings** in the main menu, or edit the config file:
+Change these under **Settings**, in the main menu or in the last tab of the desktop interface. Both use the same settings. You can also edit the config file:
 
 - Windows: `%APPDATA%\jf-cli\config.json`
 - Linux and macOS: `$XDG_CONFIG_HOME/jf-cli/config.json`, or `~/.config/jf-cli/config.json`
@@ -147,12 +150,25 @@ Change these under **Settings** in the main menu, or edit the config file:
 |---|---|---|
 | `AudioLanguages` | `""` | Preferred audio, most wanted first, such as `"jpn,eng"` |
 | `SubtitleLanguages` | `""` | Preferred subtitles, such as `"hun,eng"` |
+| `ShowSubtitles` | `true` | Start with subtitles. When off, `j` in mpv still turns them on |
+| `SubtitleSize` | `100` | Size of the subtitles in percent (50 to 300) |
+| `Interface` | `"Lists"` | `Lists` or `Desktop`, see [Desktop interface](#desktop-interface) |
 | `ResumeMode` | `"Ask"` | `Ask`, `Always` or `Never` |
+| `SkipIntro` | `"Ask"` | `Ask` (a button), `Auto` or `Off`, see [Skipping](#skipping-intros-and-credits) |
+| `SkipRecap` | `"Ask"` | The same for "previously on" |
+| `SkipCredits` | `"Ask"` | The same for the credits, and for the preview of the next episode |
 | `AutoplayNext` | `false` | Start the next episode after a countdown |
 | `AutoplayCountdownSeconds` | `5` | Length of that countdown |
+| `StillWatchingAfter` | `0` | Autoplay stops and asks after this many episodes in a row; `0` for never |
+| `Quality` | `"original"` | `original`, or a bitrate such as `"4M"` for a slow connection |
+| `Fullscreen` | `false` | Start mpv in full screen |
+| `RememberVolume` | `true` | Start mpv with the volume you used last |
+| `Volume` | `-1` | That volume; `jf` changes it by itself |
 | `SyncIntervalSeconds` | `10` | How often progress is saved |
 | `ShowSpecials` | `true` | Show Specials |
-| `ShowPosters` | `true` | Show posters in the preview, see [Posters](#posters) |
+| `ShowPosters` | `true` | Show posters in the preview of the lists, see [Posters](#posters) |
+| `HideSpoilers` | `false` | Hide the description and picture of episodes you have not watched yet |
+| `AccentColor` | `"Blue"` | Desktop interface: `Blue`, `Purple`, `Pink`, `Red`, `Orange` or `Green` |
 | `AsciiOnly` | `false` | Use plain symbols, for fonts without ✓ ▶ · |
 | `DownloadDir` | `"~/Videos/jf-cli"` | Where downloads go |
 | `MpvPath` | `""` | Path of mpv; empty means find it automatically |
@@ -182,10 +198,45 @@ This needs a terminal that can show images (sixel). `jf` asks the terminal, and 
 
 The window must be at least about 100 characters wide and 23 lines high. To turn posters off, use "Show posters" in Settings.
 
+## Desktop interface
+
+This look resembles Jellyfin's desktop app: a home page with rows of posters, libraries as walls of posters, pages with a backdrop, story and credits, and search results that appear while you type.
+
+- **Always:** open Settings and change **Interface**. `jf` switches at once and starts that way from then on. In the desktop interface, Settings is the last tab; change **Interface** there to go back.
+- **Once:** `jf -i Desktop`, or `jf -i Lists`.
+
+`jf "show name"` opens its search page. The options for lists, downloads and episodes (`-c`, `-n`, `-r`, `-b`, `-s`, `-e`, `-d`) and `-Trace` always use the lists.
+
+| Key | What it does |
+|---|---|
+| Arrow keys | Move; from the top row, `Up` goes to the tabs |
+| `Enter` | Open |
+| `Space` | Play, or resume where you stopped |
+| `Esc` or `Backspace` | Go back; on the home page, `Esc` quits |
+| `Tab`, `Shift+Tab` | Next or previous tab |
+| `/` or `Ctrl+F` | Search |
+| A letter | In a library, jump to the first title with that letter |
+| `Ctrl+W` | Mark watched or unwatched |
+| `F5` | Load the page again |
+| `Ctrl+C` | Stop mpv while something plays, otherwise quit |
+| `Ctrl+Q` | Quit |
+
+The mouse works too, on Windows: click to open, and turn the wheel to move.
+
+It needs a terminal that can show images (see [Posters](#posters)) and a window of at least 80 by 24 characters. A larger window shows larger posters. In a terminal without images, `jf` says so and shows the lists. fzf is not used. Downloads and queues are only in the lists.
+
+## Skipping intros and credits
+
+While an intro, a recap or the credits play, a button appears in the corner of mpv for 10 seconds. Press `Enter` to skip that part; this works until the part ends. In Settings you can have each of them skipped by itself, or turn the button off. If you go back into a part that was skipped, it plays.
+
+Skipping the credits to the end counts as watching the episode to the end, so autoplay goes on with the next one.
+
+`jf` gets the times from the server. This needs Jellyfin 10.10 or newer and a plugin there that finds them, such as [Intro Skipper](https://github.com/intro-skipper/intro-skipper). Without them, nothing is skipped.
+
 ## Playback
 
 - **Original quality:** by default mpv plays the original file, and the server converts nothing.
-- **`-Quality`:** the server converts the video to H.264 and AAC. That stream has one audio track, so set `AudioLanguages` to choose it. Picture-based subtitles (PGS, VobSub) are drawn into the video.
+- **A lower quality** (in Settings, or with `-Quality`): the server converts the video to H.264 and AAC. That stream has one audio track, so set `AudioLanguages` to choose it. Picture-based subtitles (PGS, VobSub) are drawn into the video.
 - **Watched state:** Jellyfin decides when something counts as watched, normally past 90%. If a video breaks off early, `jf` saves the position it really reached.
 - **Your mpv config** still applies. `jf` only turns off mpv's own resume points, because Jellyfin keeps them. `MpvExtraArgs` win over what `jf` sets.
 
@@ -215,6 +266,7 @@ Files are saved like this:
 | "Your account may not download from this server" | An administrator can allow it: Dashboard > Users > your user > "Allow media downloads". |
 | "The server did not offer a converted stream" | Your account may not be allowed to transcode. Play without `-Quality`. |
 | No posters | Make the window larger, and see [Posters](#posters) for the terminals and fzf version that work. |
+| No skip button | The server does not know the times for that episode, see [Skipping](#skipping-intros-and-credits). |
 | Symbols show as boxes | Use a font with those symbols, or turn on "Plain ASCII symbols" in Settings. |
 | Progress does not reach other devices | Check that you did not use `-NoSync`, then run with `-Trace` and look for failed calls to `/Sessions/Playing`. |
 | Anything else | Run the same command with `-Trace`. It shows each API call and where mpv's log is. Tokens are removed from both. |

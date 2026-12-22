@@ -1529,6 +1529,7 @@ Describe 'Playing' {
         Mock Get-JfMpvPath { 'mpv' }
         Mock Get-JfMpvArgument { '--', 'https://jf.example.test/x' }
         Mock Get-JfPlaybackProblem { 'Because.' }
+        Mock Get-JfSegment { }
         Mock Start-JfMpv {
             $info = [System.Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
             foreach ($a in '-NoProfile', '-Command', "exit $exit") { $info.ArgumentList.Add($a) }
@@ -1721,6 +1722,7 @@ Describe 'Reporting to Jellyfin' {
         BeforeEach {
             Mock Get-JfMpvPath { 'mpv' }
             Mock Get-JfMpvArgument { '--', 'https://jf.example.test/x' }
+            Mock Get-JfSegment { }
             Mock Start-JfMpv { [System.Diagnostics.Process]::GetCurrentProcess() }
         }
 
@@ -1945,6 +1947,20 @@ Describe 'Episode order and ranges' {
             $script:finished = $false
             Show-JfPlayScreen $screen | Should -BeNullOrEmpty
             Should -Invoke Show-JfCountdown -Times 2 -Exactly
+        }
+
+        It 'asks if you are still watching after a number of episodes in a row' {
+            $script:Jf.Config.AutoplayNext = $true
+            $script:Jf.Config.StillWatchingAfter = 2
+            Mock Show-JfCountdown { $true }
+            $screen = Get-JfPlayScreen -Item $plain[0]
+            (Show-JfPlayScreen $screen).Stay | Should -BeTrue
+            $screen.InRow | Should -Be 1
+            $script:choose = 'Next:*'
+            (Show-JfPlayScreen $screen).Stay | Should -BeTrue
+            Should -Invoke Show-JfCountdown -Times 1 -Exactly
+            Should -Invoke Show-JfLine -Times 1 -Exactly -ParameterFilter { $Text -like 'Are you still watching?*' }
+            $screen.InRow | Should -Be 0   # an answer starts the count again
         }
 
         It 'counts down, and stops when a key is pressed' {
@@ -2363,10 +2379,39 @@ Describe 'Settings' {
     }
 
     It 'offers every preference of the config' {
-        $internal = 'ServerUrl', 'UserId', 'UserName', 'DeviceId', 'AccessToken', 'TokenProtection'
+        $internal = 'ServerUrl', 'UserId', 'UserName', 'DeviceId', 'AccessToken', 'TokenProtection', 'Volume'
         $expected = @((Get-JfDefaultConfig).Keys | Where-Object { $_ -notin $internal } | Sort-Object)
         @((Get-JfSettingList).Key | Where-Object { $_ } | Sort-Object) | Should -Be $expected
-        foreach ($setting in Get-JfSettingList) { Format-JfSetting $setting | Should -Not -BeNullOrEmpty }
+        foreach ($setting in Get-JfSettingList) {
+            Format-JfSetting $setting | Should -Not -BeNullOrEmpty
+            if ($setting.Key) { Get-JfSettingText $setting | Should -Not -BeNullOrEmpty -Because $setting.Text }
+            # The explanations have their own column in the desktop interface.
+            $setting.Help.Length | Should -BeIn (1..56) -Because $setting.Text
+        }
+        (Get-JfSettingList)[-1].Kind | Should -Be 'SignOut'
+        (Get-JfSettingList -For Lists).Key | Should -Not -Contain 'AccentColor'
+        (Get-JfSettingList -For Desktop).Key | Should -Not -Contain 'FzfExtraArgs'
+    }
+
+    It 'switches to the desktop interface at once, but not where it cannot work' {
+        $script:pickKey = 'Interface'
+        $script:Jf.Run.Query = 'old search'
+        Mock Select-JfItem { [pscustomobject]@{ Key = ''; Index = 1; Items = @($Items[1]) } } -ParameterFilter { $Prompt -eq 'Interface' }
+        Mock Get-JfDesktopProblem { 'No pictures here.' }
+        (Show-JfSettingScreen @{ Name = 'Settings' }).Stay | Should -BeTrue
+        $script:Jf.Config.Interface | Should -Be 'Lists'
+        Should -Invoke Show-JfWarning -Times 1 -Exactly
+        Mock Get-JfDesktopProblem { '' }
+        { Show-JfSettingScreen @{ Name = 'Settings' } } | Should -Throw -ExceptionType ([JfQuitException])
+        $script:Jf.NextInterface | Should -Be 'Desktop'
+        $script:Jf.Run.Query | Should -Be ''
+        (Read-JfConfig -Path $script:Jf.ConfigPath).Interface | Should -Be 'Desktop'
+    }
+
+    It 'applies a new quality to this run' {
+        $script:Jf.Run.Bitrate = 0L
+        Save-JfSetting -Key 'Quality' -Value '4M'
+        $script:Jf.Run.Bitrate | Should -Be 4000000
     }
 
     It 'flips a switch, applies it at once and saves it' {
@@ -2389,6 +2434,8 @@ Describe 'Settings' {
     It 'asks again until <Key> is valid: <Good>' -ForEach @(
         @{ Key = 'SyncIntervalSeconds'; Bad = '0', '99', 'x'; Good = '15'; Value = 15 }
         @{ Key = 'AutoplayCountdownSeconds'; Bad = '-1', '61'; Good = '0'; Value = 0 }
+        @{ Key = 'SubtitleSize'; Bad = '20', '400'; Good = '110%'; Value = 110 }
+        @{ Key = 'StillWatchingAfter'; Bad = @('51'); Good = '3'; Value = 3 }
         @{ Key = 'SubtitleLanguages'; Bad = 'hungarian', 'hun;eng'; Good = 'hun, en, pt-BR'; Value = 'hun,en,pt-BR' }
         @{ Key = 'MpvPath'; Bad = @('C:\no\such\mpv.exe'); Good = [Environment]::ProcessPath; Value = [Environment]::ProcessPath }
         @{ Key = 'DownloadDir'; Bad = @(); Good = 'D:\Films'; Value = 'D:\Films' }
@@ -2487,6 +2534,193 @@ Describe 'Settings' {
     }
 }
 
+Describe 'Skipping intros and credits' {
+    BeforeEach {
+        Initialize-TestState
+        $item = [pscustomobject]@{ Id = 'i1'; Type = 'Episode'; Name = 'Pilot' }
+        $script:commands = [System.Collections.Generic.List[string]]::new()
+        Mock Send-JfMpvCommand { $script:commands.Add(($Command -join ' ')); $true }
+        function Get-TestPart { param([string]$Mode = 'Ask', [int]$From = 100, [int]$To = 160, [string]$Name = 'intro') [pscustomobject]@{ Name = $Name; Mode = $Mode; Start = $From * 10000000L; End = $To * 10000000L; Done = $false } }
+        function Get-TestSkip { param([object[]]$Part) @{ Segments = $Part; Current = $null; Clock = $null; HasKey = $false } }
+        # Has mpv report a position, as it does many times a second.
+        function Send-TestPosition {
+            param([double]$Second)
+            Update-JfPlayerState -State $state -Line ('{"event":"property-change","name":"time-pos","data":' + $Second.ToString([cultureinfo]::InvariantCulture) + '}')
+            Sync-JfSkip -Ipc @{} -State $state -Skip $skip
+        }
+        $state = Get-JfPlayerState
+    }
+
+    It 'reads the parts from the server, in order, with the setting of each' {
+        Mock Invoke-JfApi {
+            [pscustomobject]@{ Items = @(
+                    [pscustomobject]@{ Type = 'Outro'; StartTicks = 9000000000; EndTicks = 99000000000 }
+                    [pscustomobject]@{ Type = 'Intro'; StartTicks = 1000000000; EndTicks = 1600000000 }
+                    [pscustomobject]@{ Type = 'Recap'; StartTicks = 0; EndTicks = 900000000 }
+                    [pscustomobject]@{ Type = 'Commercial'; StartTicks = 2000000000; EndTicks = 3000000000 }
+                    [pscustomobject]@{ Type = 'Intro'; StartTicks = 4000000000; EndTicks = 4010000000 }
+                )
+            }
+        }
+        $script:Jf.Config.SkipIntro = 'Auto'
+        $script:Jf.Config.SkipRecap = 'Off'
+        $parts = @(Get-JfSegment -Item $item -RunTime 10000000000)
+        $parts.Name | Should -Be @('intro', 'credits')
+        $parts.Mode | Should -Be @('Auto', 'Ask')
+        $parts[1].End | Should -Be 10000000000   # never past the end of the file
+    }
+
+    It 'does not ask the server when nothing should be skipped, and plays on when asking fails' {
+        Mock Invoke-JfApi { throw [JfException]::new('Not found.', 404) }
+        @(Get-JfSegment -Item $item).Count | Should -Be 0
+        Should -Invoke Invoke-JfApi -Times 1 -Exactly
+        foreach ($key in 'SkipIntro', 'SkipRecap', 'SkipCredits') { $script:Jf.Config[$key] = 'Off' }
+        @(Get-JfSegment -Item $item).Count | Should -Be 0
+        Should -Invoke Invoke-JfApi -Times 1 -Exactly
+    }
+
+    It 'skips by itself once, and shows the button to someone who goes back' {
+        $skip = Get-TestSkip (Get-TestPart -Mode Auto)
+        Send-TestPosition 99
+        $script:commands.Count | Should -Be 0
+        Send-TestPosition 100.2
+        $script:commands | Should -Be @('seek 160 absolute+exact', 'show-text Skipped the intro 2000')
+        $state.Position | Should -Be 1600000000
+        Send-TestPosition 100.3   # still on its way when jf skipped
+        $state.Position | Should -Be 1600000000
+        Send-TestPosition 160.1
+        $script:commands.Count | Should -Be 2
+        $state.SkipClock = $null   # three seconds later
+        Send-TestPosition 120
+        @($script:commands -like 'seek*').Count | Should -Be 1
+        @($script:commands -like 'osd-overlay 1 ass-events*Skip intro*Enter*').Count | Should -Be 1
+    }
+
+    It 'shows a button and skips on Enter' {
+        $skip = Get-TestSkip (Get-TestPart)
+        Send-TestPosition 101
+        Send-TestPosition 102
+        @($script:commands -like 'seek*').Count | Should -Be 0
+        @($script:commands -like 'define-section jf-skip ENTER*').Count | Should -Be 1
+        @($script:commands -like 'enable-section jf-skip').Count | Should -Be 1
+        $script:commands.Clear()
+        Update-JfPlayerState -State $state -Line '{"event":"client-message","args":["jf-skip"]}'
+        Send-TestPosition 103
+        $script:commands | Should -Be @('seek 160 absolute+exact', 'show-text Skipped the intro 2000', 'disable-section jf-skip', 'osd-overlay 1 none ')
+    }
+
+    It 'hides the button after ten seconds, but Enter works until the part ends' {
+        $skip = Get-TestSkip (Get-TestPart)
+        Send-TestPosition 101
+        $skip.Clock = [pscustomobject]@{ ElapsedMilliseconds = 10001 }
+        $script:commands.Clear()
+        Send-TestPosition 112
+        $script:commands | Should -Be @('osd-overlay 1 none ')
+        Send-TestPosition 161
+        $script:commands[1] | Should -Be 'disable-section jf-skip'
+        $script:commands.Count | Should -Be 2
+    }
+
+    It 'goes from a skipped recap straight into the intro' {
+        $skip = Get-TestSkip (Get-TestPart -Mode Auto -From 0 -To 121 -Name 'recap'), (Get-TestPart -Mode Auto -From 117 -To 144)
+        Send-TestPosition 0.1
+        Send-TestPosition 121
+        @($script:commands -like 'seek*') | Should -Be @('seek 121 absolute+exact', 'seek 144 absolute+exact')
+    }
+
+    It 'counts an episode as finished when its credits are skipped to the end' {
+        $skip = Get-TestSkip (Get-TestPart -Mode Auto -From 3230 -To 3971 -Name 'credits')
+        Send-TestPosition 3231   # 81%, too early for Jellyfin's own rule
+        Update-JfPlayerState -State $state -Line '{"event":"end-file","reason":"eof"}'
+        $end = Get-JfStopPosition -State $state -RunTime 39710000000
+        $end.Finished | Should -BeTrue
+        $end.EndedEarly | Should -BeFalse
+    }
+}
+
+Describe 'Settings for the player' {
+    BeforeEach {
+        Initialize-TestState
+        $script:Jf.Run = @{ ResumeMode = 'Ask'; Bitrate = 0L }
+        $script:Jf.ConfigPath = Join-Path $TestDrive ("player-{0}.json" -f [guid]::NewGuid().ToString('N'))
+        Mock Get-JfCaFile { 'ca.pem' }   # the real one writes a file
+        $item = [pscustomobject]@{ Id = 'i1'; Type = 'Movie'; Name = 'Film' }
+        $playback = [pscustomobject]@{ Url = 'https://jf.example.test/x'; Subtitles = @('--sid=2') }
+    }
+
+    It 'adds nothing to mpv by default' {
+        @(Get-JfMpvArgument -Item $item -Playback $playback) -match '^--(fullscreen|volume|sub-scale|sid=no)' | Should -BeNullOrEmpty
+    }
+
+    It 'passes them on to mpv, in any culture' {
+        $script:Jf.Config.Fullscreen = $true
+        $script:Jf.Config.ShowSubtitles = $false
+        $script:Jf.Config.SubtitleSize = 125
+        $script:Jf.Config.Volume = 60
+        $before = [cultureinfo]::CurrentCulture
+        try {
+            [cultureinfo]::CurrentCulture = 'hu-HU'
+            $arguments = @(Get-JfMpvArgument -Item $item -Playback $playback)
+        }
+        finally { [cultureinfo]::CurrentCulture = $before }
+        foreach ($one in '--fullscreen=yes', '--sub-scale=1.25', '--volume=60', '--sid=no') { $arguments | Should -Contain $one }
+        $arguments.IndexOf('--sid=no') | Should -BeGreaterThan $arguments.IndexOf('--sid=2')
+        $script:Jf.Config.RememberVolume = $false
+        @(Get-JfMpvArgument -Item $item -Playback $playback) -match '^--volume' | Should -BeNullOrEmpty
+    }
+
+    It 'keeps the volume only if it was changed, and leaves other settings in the file alone' {
+        Save-JfConfig -Config $script:Jf.Config -Path $script:Jf.ConfigPath
+        $other = Read-JfConfig -Path $script:Jf.ConfigPath
+        $other.AutoplayNext = $true   # changed in another window meanwhile
+        Save-JfConfig -Config $other -Path $script:Jf.ConfigPath
+        $state = Get-JfPlayerState
+        Save-JfVolume -State $state
+        Update-JfPlayerState -State $state -Line '{"event":"property-change","name":"volume","data":100.0}'
+        Save-JfVolume -State $state
+        (Read-JfConfig -Path $script:Jf.ConfigPath).Volume | Should -Be -1
+        Update-JfPlayerState -State $state -Line '{"event":"property-change","name":"volume","data":61.6}'
+        Save-JfVolume -State $state
+        $saved = Read-JfConfig -Path $script:Jf.ConfigPath
+        $saved.Volume | Should -Be 62
+        $saved.AutoplayNext | Should -BeTrue
+    }
+
+    It 'replaces impossible values from the config file and says so' {
+        Mock Show-JfWarning { }
+        $config = Get-JfDefaultConfig
+        $config.SkipIntro = 'Sometimes'
+        $config.SubtitleSize = 5
+        $config.Quality = 'fast'
+        $config.AccentColor = 'purple'
+        Confirm-JfConfig -Config $config
+        $config.SkipIntro | Should -Be 'Ask'
+        $config.SubtitleSize | Should -Be 100
+        $config.Quality | Should -Be 'original'
+        $config.AccentColor | Should -Be 'purple'
+        Should -Invoke Show-JfWarning -Times 3 -Exactly
+        $config.Quality = '3M'
+        Confirm-JfConfig -Config $config
+        $config.Quality | Should -Be '3M'
+        Get-JfSettingText (Get-JfSettingList | Where-Object Key -EQ 'Quality') -Value '3M' | Should -Be '3 Mbit/s'
+    }
+
+    It 'hides the description and picture of an unwatched episode only' {
+        $script:Jf.Config.HideSpoilers = $true
+        $layout = [pscustomobject]@{ Kind = 'Still'; MaxWidth = 100; MaxHeight = 100 }
+        $data = @{ Id = 'e1'; Type = 'Episode'; Name = 'Pilot'; Overview = 'The butler did it.'; SeriesId = 's1'; SeriesPrimaryImageTag = 'ts'; ImageTags = [pscustomobject]@{ Primary = 'te' } }
+        $new = [pscustomobject]$data
+        $seen = [pscustomobject]($data + @{ UserData = [pscustomobject]@{ Played = $true } })
+        Get-JfPreviewText $new | Should -Not -Match 'butler'
+        Get-JfPreviewText $new | Should -Match 'is hidden until'
+        Get-JfPosterUrl -Item $new -Layout $layout | Should -Match '/Items/s1/'
+        Get-JfPreviewText $seen | Should -Match 'butler'
+        Get-JfPosterUrl -Item $seen -Layout $layout | Should -Match '/Items/e1/'
+        $script:Jf.Config.HideSpoilers = $false
+        Get-JfPreviewText $new | Should -Match 'butler'
+    }
+}
+
 Describe 'Complete runs against a mocked server' {
     BeforeEach {
         $saved = @{ Config = $env:JF_CONFIG; Server = $env:JF_SERVER; Token = $env:JF_TOKEN }
@@ -2515,6 +2749,63 @@ Describe 'Complete runs against a mocked server' {
         Should -Invoke Invoke-JfLogin -Times 0 -Exactly
         $script:menu | Should -Be @('Continue watching', 'Next up', 'Search', 'Browse library', 'Recently added', 'Settings', 'Quit')
         (Read-JfConfig -Path $env:JF_CONFIG).UserId | Should -Be 'user-1'
+    }
+
+    Context 'with the desktop interface' {
+        BeforeEach {
+            $config = Read-JfConfig -Path $env:JF_CONFIG
+            $config.Interface = 'Desktop'
+            Save-JfConfig -Config $config -Path $env:JF_CONFIG
+            Mock Get-JfDesktopProblem { '' }
+            Mock Invoke-JfNavigation { }
+        }
+
+        It 'hands over to it, with a search or without' {
+            $null = Invoke-JfMain 6>&1
+            $script:Jf.NextInterface | Should -Be 'Desktop'
+            $null = Invoke-JfMain -Query 'one', 'piece' 6>&1
+            $script:Jf.NextInterface | Should -Be 'Desktop'
+            $script:Jf.Run.Query | Should -Be 'one piece'
+            Should -Invoke Invoke-JfNavigation -Times 0
+        }
+
+        It 'uses the lists for <Name>' -ForEach @(
+            @{ Name = '-Continue'; Option = @{ Continue = $true } }, @{ Name = '-Trace'; Option = @{ Trace = $true } }
+            @{ Name = '-Interface Lists'; Option = @{ Interface = 'Lists' } }
+        ) {
+            $null = Invoke-JfMain @Option 6>&1
+            $script:Jf.NextInterface | Should -Be ''
+            Should -Invoke Invoke-JfNavigation -Times 1 -Exactly
+        }
+
+        It 'falls back to the lists where it cannot work' {
+            Mock Get-JfDesktopProblem { 'No pictures here.' }
+            Mock Show-JfWarning { }
+            $null = Invoke-JfMain 6>&1
+            $script:Jf.NextInterface | Should -Be ''
+            Should -Invoke Show-JfWarning -Times 1 -Exactly -ParameterFilter { $Text -like 'No pictures here.*lists instead.' }
+        }
+
+        It 'refuses -Interface Desktop together with an option for the lists' {
+            { Invoke-JfMain -Interface Desktop -NextUp } | Should -Throw '*cannot be combined with -NextUp*'
+        }
+
+        It 'passes on the options that both need' {
+            $option = Get-JfInterfaceOption -Bound @{ Quality = '4M'; NoSync = $true; Interface = 'Desktop'; Server = 'x' }
+            @($option.Keys | Sort-Object) | Should -Be @('NoSync', 'Quality')
+        }
+    }
+
+    It 'takes the quality from the settings, unless -Quality or -Download is given' {
+        $config = Read-JfConfig -Path $env:JF_CONFIG
+        $config.Quality = '2M'
+        Save-JfConfig -Config $config -Path $env:JF_CONFIG
+        Mock Invoke-JfNavigation { }
+        foreach ($case in @(@{ Option = @{}; Bits = 2000000 }, @{ Option = @{ Quality = 'original' }; Bits = 0 }, @{ Option = @{ Quality = '4M' }; Bits = 4000000 }, @{ Option = @{ Download = $true }; Bits = 0 })) {
+            $option = $case.Option
+            $null = Invoke-JfMain @option 6>&1
+            $script:Jf.Run.Bitrate | Should -Be $case.Bits
+        }
     }
 
     It '-Login alone signs in, reports the tools and stops' {
