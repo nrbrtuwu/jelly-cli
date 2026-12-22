@@ -240,11 +240,11 @@ It needs a terminal that can show images (see [Posters](#posters)) and a window 
 
 ## Skipping intros and credits
 
-While an intro, a recap or the credits play, a button appears in the corner of mpv for 10 seconds. Press `Enter` to skip that part; this works until the part ends. In Settings you can have each of them skipped by itself, or turn the button off. If you go back into a part that was skipped, it plays.
+While an intro, a recap or the credits play, a button appears at the bottom right of mpv for 10 seconds, just above the place where the controls show up. Press `Enter` to skip that part; this works until the part ends. In Settings you can have each of them skipped by itself, or turn the button off. If you go back into a part that was skipped, it plays.
 
 Skipping the credits to the end counts as watching the episode to the end, so autoplay goes on with the next one.
 
-`jf` gets the times from the server. This needs Jellyfin 10.10 or newer and a plugin there that finds them, such as [Intro Skipper](https://github.com/intro-skipper/intro-skipper). Without them, nothing is skipped.
+`jf` gets the times from the server. This needs Jellyfin 10.10 or newer and a plugin there that finds them, such as [Intro Skipper](https://github.com/intro-skipper/intro-skipper). Without them, nothing is skipped. If an episode has no intro times, the line "Playing ..." in `jf` says so.
 
 ## Playback
 
@@ -279,7 +279,7 @@ Files are saved like this:
 | "Your account may not download from this server" | An administrator can allow it: Dashboard > Users > your user > "Allow media downloads". |
 | "The server did not offer a converted stream" | Your account may not be allowed to transcode. Play without `-Quality`. |
 | No posters | Make the window larger, and see [Posters](#posters) for the terminals and fzf version that work. |
-| No skip button | The server does not know the times for that episode, see [Skipping](#skipping-intros-and-credits). |
+| No skip button | If `jf` says "no intro times from the server", the server does not know them for that episode. Whoever runs the server can let the plugin analyze that season again, see [Skipping](#skipping-intros-and-credits). |
 | Symbols show as boxes | Use a font with those symbols, or turn on "Plain ASCII symbols" in Settings. |
 | Progress does not reach other devices | Check that you did not use `-NoSync`, then run with `-Trace` and look for failed calls to `/Sessions/Playing`. |
 | Anything else | Run the same command with `-Trace`. It shows each API call and where mpv's log is. Tokens are removed from both. |

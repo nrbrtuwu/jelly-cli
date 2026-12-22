@@ -51,7 +51,7 @@ Checks against a real Jellyfin server. Run them from the folder with `jf.ps1`, a
 - [ ] **Ctrl+C:** press it in the terminal while something plays. mpv closes and the menu opens.
 - [ ] **`-NoSync`:** play a few minutes with it. The web page shows no change.
 - [ ] **`-Quality 2M`:** the dashboard shows the stream as transcoding.
-- [ ] **Skip button:** play an episode with an intro. The button appears when the intro starts, and `Enter` in mpv jumps to its end.
+- [ ] **Skip button:** play an episode with an intro. The button appears when the intro starts, stays readable when you move the mouse and the controls show up, and `Enter` in mpv jumps to its end.
 - [ ] **Automatic skipping:** set intros and credits to "skip automatically". Both are skipped, and the episode shows as watched on the web page.
 - [ ] **Going back:** after a skipped intro, go back into it with the left arrow key. It plays.
 - [ ] **Volume:** change the volume in mpv, and play something else. It starts with the same volume.

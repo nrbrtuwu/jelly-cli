@@ -3660,7 +3660,7 @@ function Sync-JfSkip {
                 $Skip.HasKey = Send-JfMpvCommand -Ipc $Ipc -Command 'define-section', 'jf-skip', "ENTER script-message jf-skip`nKP_ENTER script-message jf-skip", 'force'
             }
             $null = Send-JfMpvCommand -Ipc $Ipc -Command 'enable-section', 'jf-skip'
-            $null = Send-JfMpvCommand -Ipc $Ipc -Command 'osd-overlay', 1, 'ass-events', (Get-JfSkipButton $now.Name), 0, 720, 0, $false, $false
+            $null = Send-JfMpvCommand -Ipc $Ipc -Command 'osd-overlay', 1, 'ass-events', (Get-JfSkipButton $now.Name), 0, 720, 2000, $false, $false   # 2000: in front of the controls
             $Skip.Clock = [System.Diagnostics.Stopwatch]::StartNew()
         }
         else { $null = Send-JfMpvCommand -Ipc $Ipc -Command 'disable-section', 'jf-skip' }
@@ -3676,10 +3676,13 @@ function Get-JfSkipButton {
     <#
     .SYNOPSIS
         Returns the skip button in the text format of mpv's overlays (ASS), for the bottom right.
+    .DESCRIPTION
+        It sits above the place where mpv's controls appear. Scripts such as ModernX darken the
+        bottom of the video behind their buttons, which would otherwise hide it.
     #>
     param([Parameter(Mandatory)][string]$Name)
-    # A thick, slightly soft outline makes the box around the text.
-    "{\an3\fs30\bord12\blur1\3c&H242424&\1c&HFFFFFF&}Skip $Name\h\h{\1c&HDCA400&}Enter"
+    # A thick, slightly soft outline makes the box around the text. The empty last line lifts it.
+    "{\an3\fs30\bord12\blur1\3c&H242424&\1c&HFFFFFF&}Skip $Name\h\h{\1c&HDCA400&}Enter\N{\fs110\bord0}\h"
 }
 
 function Save-JfVolume {
@@ -3828,6 +3831,10 @@ function Invoke-JfPlayer {
 
     $from = if ($StartTicks -gt 0) { " from $(Format-JfPosition $StartTicks)" } else { '' }
     $hint = if ($noSync) { 'q in mpv to stop; progress is not saved' } else { 'q in mpv to stop' }
+    # Without this, a missing skip button looks like a fault of jf or mpv.
+    if ((Get-JfProp $Item 'Type') -eq 'Episode' -and $script:Jf.Config.SkipIntro -ne 'Off' -and @($segments | Where-Object { $_.Name -eq 'intro' }).Count -eq 0) {
+        $hint += '; no intro times from the server'
+    }
     $transcode = $Playback.PlayMethod -eq 'Transcode'
     if ($transcode) { $from += " at $(Format-JfBitrate $script:Jf.Run.Bitrate)" }
     Show-JfSuccess "$($script:Jf.Sym.Play) Playing $(Get-JfShortTitle $Item)$from ($hint)"
