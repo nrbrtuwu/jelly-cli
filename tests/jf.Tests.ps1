@@ -1549,6 +1549,24 @@ Describe 'Playing' {
         Should -Invoke Show-JfWarning -Times $Warns -Exactly
     }
 
+    It 'says so when the server has no intro times: <Name>' -ForEach @(
+        @{ Name = 'episode without any times'; Type = 'Episode'; Parts = @(); Mode = 'Ask'; Says = $true }
+        @{ Name = 'episode with only credits'; Type = 'Episode'; Parts = @('credits'); Mode = 'Auto'; Says = $true }
+        @{ Name = 'episode with an intro'; Type = 'Episode'; Parts = @('intro', 'credits'); Mode = 'Ask'; Says = $false }
+        @{ Name = 'skipping intros is off'; Type = 'Episode'; Parts = @(); Mode = 'Off'; Says = $false }
+        @{ Name = 'a film'; Type = 'Movie'; Parts = @(); Mode = 'Ask'; Says = $false }
+    ) {
+        $found = @($Parts | ForEach-Object { [pscustomobject]@{ Name = $_; Mode = 'Ask'; Start = 0L; End = 900000000L; Done = $false } })
+        $script:Jf.Config.SkipIntro = $Mode
+        $item.Type = $Type
+        Mock Get-JfMpvPath { 'mpv' }
+        Mock Get-JfMpvArgument { '--', 'https://jf.example.test/x' }
+        Mock Get-JfSegment { $found }
+        Mock Start-JfMpv { throw 'far enough' }
+        { Invoke-JfPlayer -Item $item -Playback $playback } | Should -Throw 'far enough'
+        Should -Invoke Show-JfSuccess -Times 1 -Exactly -ParameterFilter { ($Text -like '*no intro times from the server*') -eq $Says }
+    }
+
     It 'removes the token from the log it keeps and deletes the original' {
         $raw = Join-Path $TestDrive 'raw.log'
         Set-Content -LiteralPath $raw -Value "option 'http-header-fields-append' = 'Authorization: MediaBrowser Token=`"$($script:Jf.Token)`"'"
@@ -2616,6 +2634,14 @@ Describe 'Skipping intros and credits' {
         Update-JfPlayerState -State $state -Line '{"event":"client-message","args":["jf-skip"]}'
         Send-TestPosition 103
         $script:commands | Should -Be @('seek 160 absolute+exact', 'show-text Skipped the intro 2000', 'disable-section jf-skip', 'osd-overlay 1 none ')
+    }
+
+    It 'keeps the button clear of the controls of mpv, and in front of them' {
+        $skip = Get-TestSkip (Get-TestPart)
+        Send-TestPosition 101
+        $button = @($script:commands -like 'osd-overlay 1 ass-events*')
+        $button.Count | Should -Be 1
+        $button[0] | Should -Match 'Enter\\N\{\\fs110\\bord0\}\\h 0 720 2000 False False$'   # ModernX and mpv's own controls use 1000
     }
 
     It 'hides the button after ten seconds, but Enter works until the part ends' {
