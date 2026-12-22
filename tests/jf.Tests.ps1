@@ -797,6 +797,363 @@ Describe 'Picker' {
     }
 }
 
+Describe 'Posters' {
+    BeforeAll {
+        # The same types that jf compiles in the background.
+        $types = Add-Type -TypeDefinition (Get-JfPosterSource) -PassThru
+        $sixelType = $types | Where-Object Name -EQ 'JfSixel'
+        $loaderType = $types | Where-Object Name -EQ 'JfPosterLoader'
+
+        function Get-TestPng {
+            # Builds a PNG whose rows use every filter in turn, as real encoders do.
+            param([int[][]]$Colour, [int]$Width, [int]$Height, [ValidateSet(3, 4)][int]$Channels = 3)
+            $raw = [System.IO.MemoryStream]::new()
+            $above = [int[]]::new($Width * $Channels)
+            for ($y = 0; $y -lt $Height; $y++) {
+                $row = [int[]]@(for ($x = 0; $x -lt $Width; $x++) {
+                        $Colour[($x + $y) % $Colour.Count]
+                        if ($Channels -eq 4) { 255 }
+                    })
+                $filter = $y % 5
+                $raw.WriteByte($filter)
+                for ($i = 0; $i -lt $row.Count; $i++) {
+                    $a = if ($i -ge $Channels) { $row[$i - $Channels] } else { 0 }
+                    $c = if ($i -ge $Channels) { $above[$i - $Channels] } else { 0 }
+                    $b = $above[$i]
+                    $guess = switch ($filter) {
+                        0 { 0 }
+                        1 { $a }
+                        2 { $b }
+                        3 { ($a + $b) -shr 1 }
+                        4 {
+                            $pa = [math]::Abs($b - $c); $pb = [math]::Abs($a - $c); $pc = [math]::Abs($a + $b - 2 * $c)
+                            if ($pa -le $pb -and $pa -le $pc) { $a } elseif ($pb -le $pc) { $b } else { $c }
+                        }
+                    }
+                    $raw.WriteByte(($row[$i] - $guess + 512) % 256)
+                }
+                $above = $row
+            }
+            $packed = [System.IO.MemoryStream]::new()
+            $zip = [System.IO.Compression.ZLibStream]::new($packed, [System.IO.Compression.CompressionMode]::Compress, $true)
+            $zip.Write($raw.ToArray())
+            $zip.Dispose()
+            $number = { param($n) $bytes = [BitConverter]::GetBytes([int]$n); [array]::Reverse($bytes); $bytes }
+            $data = $packed.ToArray()
+            $half = [int][math]::Floor($data.Count / 2)   # split, as large pictures are
+            $png = [System.Collections.Generic.List[byte]]::new([byte[]](137, 80, 78, 71, 13, 10, 26, 10))
+            $header = [byte[]](@(& $number $Width) + @(& $number $Height) + @(8, $(if ($Channels -eq 4) { 6 } else { 2 }), 0, 0, 0))
+            foreach ($chunk in @{ N = 'IHDR'; D = $header }, @{ N = 'IDAT'; D = $data[0..($half - 1)] }, @{ N = 'IDAT'; D = $data[$half..($data.Count - 1)] }, @{ N = 'IEND'; D = @() }) {
+                $png.AddRange([byte[]]@(& $number $chunk.D.Count))
+                $png.AddRange([System.Text.Encoding]::ASCII.GetBytes($chunk.N))
+                $png.AddRange([byte[]]@($chunk.D))
+                $png.AddRange([byte[]](0, 0, 0, 0))   # checksum, not read
+            }
+            , $png.ToArray()
+        }
+
+        function Read-TestSixel {
+            # Draws sixel text again: returns the colour of each pixel as 'r,g,b' in percent.
+            param([string]$Text)
+            $null = $Text -match '^\eP0;1;q"1;1;(\d+);(\d+)(.*)\e\\$'
+            $width, $height, $body = [int]$Matches[1], [int]$Matches[2], $Matches[3]
+            $pixels = [string[]]::new($width * $height)
+            $palette = @{}
+            $x = 0; $top = 0; $colour = ''
+            foreach ($m in [regex]::Matches($body, '#(\d+);2;(\d+;\d+;\d+)|#(\d+)|!(\d+)([?-~])|([?-~])|(\$)|(-)')) {
+                $g = $m.Groups
+                if ($g[2].Success) { $palette[$g[1].Value] = $g[2].Value -replace ';', ','; continue }
+                if ($g[3].Success) { $colour = $palette[$g[3].Value]; continue }
+                if ($g[7].Success) { $x = 0; continue }
+                if ($g[8].Success) { $x = 0; $top += 6; continue }
+                $run = if ($g[4].Success) { [int]$g[4].Value } else { 1 }
+                $bits = [int][char]($g[5].Value + $g[6].Value) - 63
+                for ($n = 0; $n -lt $run; $n++, $x++) {
+                    for ($k = 0; $k -lt 6; $k++) { if ($bits -band (1 -shl $k)) { $pixels[($top + $k) * $width + $x] = $colour } }
+                }
+            }
+            [pscustomobject]@{ Width = $width; Height = $height; Pixels = $pixels }
+        }
+
+        function Get-TestLayout {
+            param([string]$Kind = 'Poster', [int]$Width = 120, [int]$Height = 30)
+            $size = [pscustomobject]@{ Width = $Width; Height = $Height }
+            Mock Get-JfWindowSize { $size }.GetNewClosure()
+            Get-JfPosterLayout -Kind $Kind
+        }
+    }
+
+    BeforeEach {
+        Initialize-TestState
+        $script:Jf.FzfPath = 'fzf-for-test'
+        $script:Jf.FzfVersion = [version]'0.73.1'
+        $terminal = [pscustomobject]@{ Sixel = $true; CellWidth = 10; CellHeight = 20 }
+        $script:Jf.Poster = @{ Terminal = $terminal; Shell = $null; Compiling = $null; Type = $loaderType; Client = $null }
+    }
+
+    It 'draws every pixel in its own colour (<Channels> channels)' -ForEach @{ Channels = 3 }, @{ Channels = 4 } {
+        $colours = @(255, 0, 0), @(0, 0, 255), @(255, 255, 255), @(0, 0, 0)
+        $drawn = Read-TestSixel ($sixelType::Encode((Get-TestPng -Colour $colours -Width 13 -Height 20 -Channels $Channels)))
+        $drawn.Width, $drawn.Height | Should -Be 13, 20
+        $names = '100,0,0', '0,0,100', '100,100,100', '0,0,0'
+        $expected = for ($y = 0; $y -lt 20; $y++) { for ($x = 0; $x -lt 13; $x++) { $names[($x + $y) % 4] } }
+        $drawn.Pixels -join ' ' | Should -BeExactly ($expected -join ' ')
+    }
+
+    It 'stays within 255 colours and close to the original in a colourful picture' {
+        $colours = for ($i = 0; $i -lt 600; $i++) { , @((($i * 37) % 256), (($i * 91) % 256), (($i * 53) % 256)) }
+        $text = $sixelType::Encode((Get-TestPng -Colour $colours -Width 40 -Height 40))
+        [regex]::Matches($text, '#\d+;2;').Count | Should -BeLessOrEqual 255
+        $drawn = Read-TestSixel $text
+        $drawn.Pixels -contains $null | Should -BeFalse
+        $average = ($drawn.Pixels | ForEach-Object { [int]$_.Split(',')[0] } | Measure-Object -Average).Average
+        $average | Should -BeGreaterThan 45
+        $average | Should -BeLessThan 55
+    }
+
+    It 'refuses a file that is not a picture it can read' {
+        { $sixelType::Encode([byte[]]::new(60)) } | Should -Throw
+    }
+
+    It 'reads what the terminal says about itself: <Reply>' -ForEach @(
+        @{ Reply = '[6;20;10t|[?61;4;6;7;52c'; Sixel = $true; Cell = '10x20' }
+        @{ Reply = '[6;32;15t|[?62;22;4c'; Sixel = $true; Cell = '15x32' }
+        @{ Reply = '[?61;6;7;14;22;42c'; Sixel = $false; Cell = '10x20' }
+        @{ Reply = '[6;0;0t|[?1;2c'; Sixel = $false; Cell = '10x20' }
+        @{ Reply = ''; Sixel = $false; Cell = '10x20' }
+    ) {
+        $info = ConvertFrom-JfTerminalReply ($Reply -replace '\|?\[', "$([char]27)[")
+        $info.Sixel | Should -Be $Sixel
+        "$($info.CellWidth)x$($info.CellHeight)" | Should -Be $Cell
+    }
+
+    It 'fits the image into the pane fzf will draw' {
+        # Measured in fzf: a window of 120x30 has a preview pane of 47x19.
+        $poster = Get-TestLayout
+        $poster.Rows, $poster.Columns, $poster.TextWidth | Should -Be 14, 19, 26
+        $still = Get-TestLayout -Kind 'Still'
+        $still.Rows, $still.Columns | Should -Be 9, 32
+        foreach ($kind in 'Poster', 'Still') {
+            foreach ($size in @(100, 24), @(120, 60), @(250, 70), @(100, 90)) {
+                $layout = Get-TestLayout -Kind $kind -Width $size[0] -Height $size[1]
+                $layout.Columns | Should -BeLessOrEqual ([math]::Floor(($size[0] - 5) * 0.45) - 4)
+                $layout.Rows | Should -BeLessOrEqual ([math]::Floor(($size[1] - 1) * 0.8) - 9)
+            }
+        }
+    }
+
+    It 'shows no image when <Case>' -ForEach @(
+        @{ Case = 'the window is narrow'; Width = 90; Height = 40 }
+        @{ Case = 'the window is low'; Width = 150; Height = 20 }
+    ) {
+        Get-TestLayout -Width $Width -Height $Height | Should -BeNullOrEmpty
+    }
+
+    It 'shows no image when posters are off, or the terminal or fzf cannot' {
+        $script:Jf.Config.ShowPosters = $false
+        Get-TestLayout | Should -BeNullOrEmpty
+        (Get-JfImageQuery).enableImages | Should -BeFalse
+        $script:Jf.Config.ShowPosters = $true
+        (Get-JfImageQuery).enableImageTypes | Should -Be 'Primary'
+        $script:Jf.Poster = $null
+        Mock Get-JfTerminalInfo { [pscustomobject]@{ Sixel = $false; CellWidth = 10; CellHeight = 20 } }
+        Get-TestLayout | Should -BeNullOrEmpty
+        Get-TestLayout | Should -BeNullOrEmpty
+        Should -Invoke Get-JfTerminalInfo -Times 1 -Exactly
+        $script:Jf.Poster = $null
+        $script:Jf.FzfVersion = [version]'0.65'
+        Get-TestLayout | Should -BeNullOrEmpty
+        Should -Invoke Get-JfTerminalInfo -Times 1 -Exactly
+    }
+
+    It 'compiles in the background once, and gives up quietly if that fails' {
+        Mock Get-JfTerminalInfo { [pscustomobject]@{ Sixel = $true; CellWidth = 10; CellHeight = 20 } }
+        $script:Jf.Poster = $null
+        Test-JfPoster | Should -BeTrue
+        $script:Jf.Poster.Type.Name | Should -Be 'JfPosterLoader'
+        Mock Get-JfPosterSource { 'this is not C#' }
+        $script:Jf.Poster = $null
+        Test-JfPoster | Should -BeFalse
+        Test-JfPoster | Should -BeFalse
+    }
+
+    It 'picks the image: <Case>' -ForEach @(
+        @{ Case = 'movie'; Kind = 'Poster'; Item = @{ Id = 'm'; Type = 'Movie'; ImageTags = @{ Primary = 't1' } }; Expected = 'm t1' }
+        @{ Case = 'episode in a mixed list'; Kind = 'Poster'; Item = @{ Id = 'e'; Type = 'Episode'; ImageTags = @{ Primary = 't1' }; SeriesId = 's'; SeriesPrimaryImageTag = 't2' }; Expected = 's t2' }
+        @{ Case = 'episode of a series without a poster'; Kind = 'Poster'; Item = @{ Id = 'e'; Type = 'Episode'; ImageTags = @{ Primary = 't1' }; SeriesId = 's' }; Expected = 'e t1' }
+        @{ Case = 'episode in its season'; Kind = 'Still'; Item = @{ Id = 'e'; Type = 'Episode'; ImageTags = @{ Primary = 't1' }; SeriesId = 's'; SeriesPrimaryImageTag = 't2' }; Expected = 'e t1' }
+        @{ Case = 'episode without a scene'; Kind = 'Still'; Item = @{ Id = 'e'; Type = 'Episode'; ImageTags = @{}; SeriesId = 's'; SeriesPrimaryImageTag = 't2' }; Expected = '' }
+        @{ Case = 'season without a poster'; Kind = 'Poster'; Item = @{ Id = 'x'; Type = 'Season'; ImageTags = @{}; SeriesId = 's'; SeriesPrimaryImageTag = 't2' }; Expected = 's t2' }
+        @{ Case = 'nothing at all'; Kind = 'Poster'; Item = @{ Id = 'm'; Type = 'Movie' }; Expected = '' }
+    ) {
+        $url = Get-JfPosterUrl -Item ([pscustomobject]$Item) -Layout (Get-TestLayout -Kind $Kind)
+        if (-not $Expected) { $url | Should -BeExactly ''; return }
+        $id, $tag = $Expected.Split(' ')
+        $url | Should -BeLike "https://jf.example.test/jellyfin/Items/$id/Images/Primary``?*"
+        $url | Should -Match "[?&]tag=$tag(&|$)"
+        $url | Should -Match '[?&]format=Png'
+        $url | Should -Not -Match $script:Jf.Token
+    }
+
+    It 'wraps "<Text>" at <Width>' -ForEach @(
+        @{ Text = 'one two three'; Width = 8; Expected = 'one two|three' }
+        @{ Text = 'abcdefghij kl'; Width = 4; Expected = 'abcd|efgh|ij|kl' }
+        @{ Text = ''; Width = 5; Expected = '' }
+    ) {
+        @(Split-JfText -Text $Text -Width $Width) -join '|' | Should -BeExactly $Expected
+    }
+
+    It 'puts the facts beside a poster, and everything below a still' {
+        $esc = [char]27
+        $text = "$esc[1mA film with quite a long title (2019)$esc[0m`n20m`n`nFirst.`n`nSecond."
+        $layout = Get-TestLayout
+        $lines = (Format-JfPosterText -Text $text -Layout $layout).Split("`n")
+        $margin = ' ' * ($layout.Columns + 2)
+        $lines[0] | Should -BeExactly "$margin$esc[1mA film with quite a long$esc[0m"
+        $lines[1] | Should -BeExactly "$margin$esc[1mtitle (2019)$esc[0m"
+        $lines[2] | Should -BeExactly "${margin}20m"
+        $lines[3..($layout.Rows - 1)] -join '' | Should -BeExactly ''
+        $lines[$layout.Rows..($lines.Count - 1)] | Should -Be ' ', 'First.', '', 'Second.'
+
+        $layout = Get-TestLayout -Kind 'Still'
+        $lines = (Format-JfPosterText -Text $text -Layout $layout).Split("`n")
+        $lines[0..($layout.Rows - 1)] -join '' | Should -BeExactly ''
+        $lines[$layout.Rows] | Should -BeExactly ' '
+        $lines[($layout.Rows + 1)..($lines.Count - 1)] -join "`n" | Should -BeExactly $text
+    }
+
+    It 'keeps the image in place while the text scrolls, and lets fzf hear about new posters' {
+        $with = @(Get-JfFzfArgument -Prompt 'x' -Preview -PosterRows 14 -Version '0.73.1')
+        $with | Should -Contain '--listen=fzf.sock'
+        ($with | Where-Object { $_ -like '--preview-window=*' }) | Should -BeLike '--preview-window=right,45%,wrap-word,noinfo,~15,<40(*'
+        ($with | Where-Object { $_ -like '--preview=*' }) | Should -Match 'now'
+        $without = @(Get-JfFzfArgument -Prompt 'x' -Preview -Version '0.73.1') -join ' '
+        $without | Should -Not -Match 'listen|noinfo|~|now'
+    }
+
+    Context 'loading' {
+        BeforeAll {
+            $script:png = Get-TestPng -Colour @(255, 0, 0), @(0, 255, 0) -Width 20 -Height 30
+            $web = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $web.Start()
+            $port = $web.LocalEndpoint.Port
+            $asked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+            $webJob = Start-ThreadJob -ScriptBlock {
+                $web = $using:web; $png = $using:png; $asked = $using:asked
+                while ($true) {
+                    try { $client = $web.AcceptTcpClient() } catch { return }
+                    try {
+                        $stream = $client.GetStream()
+                        $reader = [System.IO.StreamReader]::new($stream)
+                        $id = $reader.ReadLine().Split('/')[2]
+                        while ($reader.ReadLine()) { $null = 0 }
+                        $asked.Enqueue($id)
+                        $code = if ($id -like 'gone*') { '404 Not Found' } else { '200 OK' }
+                        $body = if ($id -like 'gone*') { [byte[]]::new(0) } elseif ($id -like 'odd*') { [byte[]]::new(50) } else { $png }
+                        $head = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $code`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n")
+                        $stream.Write($head, 0, $head.Length)
+                        $stream.Write($body, 0, $body.Length)
+                    }
+                    catch { $null = $_ }
+                    $client.Dispose()
+                }
+            }
+            function Wait-Test { param([scriptblock]$Until) for ($i = 0; $i -lt 200 -and -not (& $Until); $i++) { Start-Sleep -Milliseconds 20 }; & $Until }
+        }
+        AfterAll {
+            $web.Stop()
+            $webJob | Remove-Job -Force
+        }
+        BeforeEach {
+            $script:Jf.Poster.Client = Get-JfHttpClient
+            $folder = New-JfTempFolder
+            $asked.Clear()
+            $run = [guid]::NewGuid().ToString('N')   # the loader remembers posters by address
+            0..39 | ForEach-Object { [System.IO.File]::WriteAllText("$folder/$_.txt", "a`nb`n `nabout $_") }
+            $layout = [pscustomobject]@{ Rows = 2 }
+            function Get-TestUrl { param([string[]]$Id) foreach ($i in $Id) { if ($i) { "http://127.0.0.1:$port/Items/$i/Images?$run" } else { '' } } }
+            function Test-Drawn { param([int]$Row) [System.IO.File]::ReadAllText("$folder/$Row.txt").Contains("$([char]27)P0;1;q") }
+        }
+        AfterEach {
+            Remove-Item -LiteralPath $folder -Recurse -Force
+        }
+
+        It 'loads around the cursor, follows it, and tells fzf when the shown one is ready' {
+            $ear = [System.Net.Sockets.Socket]::new('Unix', 'Stream', 'Unspecified')
+            $ear.Bind([System.Net.Sockets.UnixDomainSocketEndPoint]::new([System.IO.Path]::Combine($folder, 'fzf.sock')))
+            $ear.Listen(10)
+            $ear.ReceiveTimeout = 5000
+            [System.IO.File]::WriteAllText("$folder/now", "0`r`n")
+            $loader = Open-JfPosterLoader -Folder $folder -Url (Get-TestUrl (0..39)) -Layout $layout -First 0
+            try {
+                foreach ($row in 0, 30) {
+                    if ($row) { [System.IO.File]::WriteAllText("$folder/now", "$row`r`n") }
+                    $call = $ear.AcceptAsync()
+                    $call.Wait(5000) | Should -BeTrue
+                    $buffer = [byte[]]::new(500)
+                    $size = $call.Result.Receive($buffer)
+                    [System.Text.Encoding]::ASCII.GetString($buffer, 0, $size) | Should -BeLike 'POST /*refresh-preview'
+                    $null = $call.Result.Send([byte[]](79, 75))
+                    $call.Result.Dispose()
+                    Test-Drawn $row | Should -BeTrue
+                }
+                Wait-Test { (Test-Drawn 38) -and (Test-Drawn 28) } | Should -BeTrue
+            }
+            finally {
+                $loader.Dispose()
+                $ear.Dispose()
+            }
+            $lines = [System.IO.File]::ReadAllText("$folder/30.txt").Split("`n")
+            $lines.Count | Should -Be 4
+            $lines[0, 1, 3] | Should -Be 'a', 'b', 'about 30'
+            $lines[2] | Should -Match '^\e_G\e\[2A\eP0;1;q"1;1;20;30.*\e\\ $'
+            Test-Drawn 20 | Should -BeFalse
+            @($asked | Group-Object | Where-Object Count -GT 1).Count | Should -Be 0
+        }
+
+        It 'leaves the text alone when there is no usable image, and loads the rest' {
+            $loader = Open-JfPosterLoader -Folder $folder -Url (Get-TestUrl 'gone', '', 'odd', 'fine') -Layout $layout -First 0
+            try { Wait-Test { Test-Drawn 3 } | Should -BeTrue }
+            finally { $loader.Dispose() }
+            foreach ($i in 0..2) { [System.IO.File]::ReadAllText("$folder/$i.txt") | Should -BeExactly "a`nb`n `nabout $i" }
+        }
+
+        It 'has a poster ready at once the second time' {
+            $urls = @(Get-TestUrl 'again')
+            $loader = Open-JfPosterLoader -Folder $folder -Url $urls -Layout $layout -First 0
+            $null = Wait-Test { Test-Drawn 0 }
+            $loader.Dispose()
+            [System.IO.File]::WriteAllText("$folder/0.txt", "a`nb`n `nnew")
+            $loader = Open-JfPosterLoader -Folder $folder -Url $urls -Layout $layout -First 0
+            Test-Drawn 0 | Should -BeTrue
+            $loader.Dispose()
+            @($asked).Count | Should -Be 1
+        }
+
+        It 'works through the menu, and cleans up' {
+            Mock Get-JfWindowSize { [pscustomobject]@{ Width = 120; Height = 30 } }
+            Mock Invoke-JfFzf {
+                $script:menuFolder = $Folder
+                $script:menuArguments = $Argument
+                for ($i = 0; $i -lt 200 -and -not [System.IO.File]::ReadAllText("$Folder/0.txt").Contains('P0;1;q'); $i++) { Start-Sleep -Milliseconds 20 }
+                $script:menuText = 0, 1 | ForEach-Object { [System.IO.File]::ReadAllText("$Folder/$_.txt") }
+                [pscustomobject]@{ ExitCode = 130; Line = @() }
+            }
+            $script:Jf.ServerUrl = "http://127.0.0.1:$port"
+            $list = @([pscustomobject]@{ Id = "menu$run"; Type = 'Movie'; ImageTags = @{ Primary = 't' } }, [pscustomobject]@{ Id = 'none'; Type = 'Movie' })
+            $null = Select-JfItem -Items $list -Label { 'x' } -Preview { param($item) "about $($item.Id)" } -Image Poster
+            $script:menuText[0] | Should -Match '(?s)about.*menu.*\eP0;1;q'
+            $script:menuText[1] | Should -BeExactly 'about none'
+            $script:menuArguments | Should -Contain '--listen=fzf.sock'
+            Test-Path -LiteralPath $script:menuFolder | Should -BeFalse
+
+            Mock Invoke-JfFzf { $script:menuArguments = $Argument; [pscustomobject]@{ ExitCode = 130; Line = @() } }
+            $null = Select-JfItem -Items $list[1] -Label { 'x' } -Preview { 'text' } -Image Poster
+            $script:menuArguments | Should -Not -Contain '--listen=fzf.sock'
+        }
+    }
+}
+
 Describe 'Numbered lists without fzf' {
     BeforeEach {
         Initialize-TestState

@@ -2,6 +2,11 @@
 
 Checks against a real Jellyfin server. Run them from the folder with `jf.ps1`, and replace the names with something from your library.
 
+## Installing
+
+- [ ] **Install:** run `powershell -ExecutionPolicy Bypass -File .\install.ps1`. Every line says "ok", and `jf` starts in a new tab from any folder.
+- [ ] **Uninstall:** run `.\install.ps1 -Uninstall`. `jf` is not recognized in a new tab. Install it again afterwards.
+
 ## Signing in
 
 - [ ] **Quick Connect:** run `.\jf.ps1 -Login`, choose 1 and approve the code in another app. It says "Signed in as ...".
@@ -16,6 +21,9 @@ Checks against a real Jellyfin server. Run them from the folder with `jf.ps1`, a
 - [ ] **Accents:** search for a title with characters such as `é` or `日本`. The list shows them correctly.
 - [ ] **One season:** open a show with a single season. It goes straight to the episodes.
 - [ ] **Specials:** open a show with Specials. They are listed as "Specials", and disappear when "Show Specials" is off.
+
+- [ ] **Posters:** browse a library in a window about 120 characters wide. The poster appears beside the title and changes as you move, and nothing is left behind when you press `?`, open an item or go back.
+- [ ] **Scenes:** open an episode list. Each episode shows its own picture above the text.
 
 ## Playing
 

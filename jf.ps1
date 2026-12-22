@@ -183,6 +183,7 @@ function Initialize-JfState {
         CaFile        = ''
         FzfPath       = $null
         FzfVersion    = $null
+        Poster        = $null
     }
 }
 
@@ -504,6 +505,7 @@ function Get-JfDefaultConfig {
         DownloadDir              = '~/Videos/jf-cli'
         AsciiOnly                = $false
         ShowSpecials             = $true
+        ShowPosters              = $true
     }
 }
 
@@ -1675,6 +1677,578 @@ function Get-JfPreviewText {
 
 #endregion
 
+#region Posters (sixel images in the preview pane) ------------------------------------------
+
+function Get-JfPosterSource {
+    <#
+    .SYNOPSIS
+        Returns the C# code that turns posters into sixel and loads them in the background.
+    .DESCRIPTION
+        C#, because PowerShell needs seconds per picture, and because the posters have to load
+        while fzf runs.
+    #>
+    @'
+using System;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class JfSixel
+{
+    // Turns a PNG into sixel, the image format terminals understand.
+    public static string Encode(byte[] png)
+    {
+        int width, height;
+        int[] pixels = ReadPng(png, out width, out height);
+        var palette = GetPalette(pixels, 255);
+        return Write(ToPalette(pixels, width, height, palette), width, height, palette);
+    }
+
+    // Reads the kind of PNG Jellyfin sends (8 bits per channel, not interlaced) without needing
+    // a graphics library. Transparent parts become black.
+    private static int[] ReadPng(byte[] png, out int width, out int height)
+    {
+        width = BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16));
+        height = BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20));
+        int channels = png[25] == 6 ? 4 : png[25] == 2 ? 3 : png[25] == 4 ? 2 : png[25] == 0 ? 1 : 0;
+        if (png[24] != 8 || channels == 0 || png[28] != 0 || width < 1 || height < 1 || width > 2000 || height > 2000)
+            throw new InvalidDataException("Unsupported PNG");
+        var packed = new MemoryStream();
+        for (int at = 8; at + 12 <= png.Length;)
+        {
+            int length = BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(at));
+            if (png[at + 4] == 'I' && png[at + 5] == 'D') packed.Write(png, at + 8, length);
+            at += 12 + length;
+        }
+        packed.Position = 0;
+        int stride = width * channels;
+        byte[] row = new byte[stride], above = new byte[stride];
+        var pixels = new int[width * height];
+        using (var data = new ZLibStream(packed, CompressionMode.Decompress))
+            for (int y = 0; y < height; y++)
+            {
+                int filter = data.ReadByte();
+                data.ReadExactly(row, 0, stride);
+                for (int i = 0; i < stride; i++)
+                {
+                    int left = i >= channels ? row[i - channels] : 0, up = above[i], corner = i >= channels ? above[i - channels] : 0;
+                    int add = filter == 1 ? left : filter == 2 ? up : filter == 3 ? (left + up) / 2 : 0;
+                    if (filter == 4)
+                    {
+                        int dl = Math.Abs(up - corner), du = Math.Abs(left - corner), dc = Math.Abs(left + up - 2 * corner);
+                        add = dl <= du && dl <= dc ? left : du <= dc ? up : corner;
+                    }
+                    row[i] += (byte)add;
+                }
+                for (int x = 0; x < width; x++)
+                {
+                    int i = x * channels, alpha = channels % 2 == 0 ? row[i + channels - 1] : 255;
+                    int r = row[i], g = channels > 2 ? row[i + 1] : r, b = channels > 2 ? row[i + 2] : r;
+                    pixels[y * width + x] = r * alpha / 255 << 16 | g * alpha / 255 << 8 | b * alpha / 255;
+                }
+                var swap = above; above = row; row = swap;
+            }
+        return pixels;
+    }
+
+    // Median cut: keep splitting the group of colours that matters most, then average each group.
+    private static List<int[]> GetPalette(int[] pixels, int size)
+    {
+        var count = new int[32768];
+        foreach (int p in pixels) count[Index(p >> 16 & 255, p >> 8 & 255, p & 255)]++;
+        var all = new List<int>();
+        for (int i = 0; i < count.Length; i++) if (count[i] > 0) all.Add(i);
+        var groups = new List<List<int>> { all };
+        while (groups.Count < size)
+        {
+            int best = -1, bestShift = 0;
+            double bestScore = 0;
+            for (int g = 0; g < groups.Count; g++)
+            {
+                if (groups[g].Count < 2) continue;
+                long total = 0;
+                foreach (int c in groups[g]) total += count[c];
+                for (int shift = 0; shift <= 10; shift += 5)
+                {
+                    int low = 31, high = 0;
+                    foreach (int c in groups[g]) { int v = c >> shift & 31; low = Math.Min(low, v); high = Math.Max(high, v); }
+                    double score = (high - low) * Math.Sqrt(total);
+                    if (score > bestScore) { bestScore = score; best = g; bestShift = shift; }
+                }
+            }
+            if (best < 0) break;
+            var group = groups[best];
+            group.Sort((a, b) => (a >> bestShift & 31).CompareTo(b >> bestShift & 31));
+            long half = 0, sum = 0;
+            foreach (int c in group) half += count[c];
+            half /= 2;
+            int cut = 0;
+            while (cut < group.Count - 1 && sum + count[group[cut]] <= half) sum += count[group[cut++]];
+            cut = Math.Max(1, cut);
+            groups.Add(group.GetRange(cut, group.Count - cut));
+            group.RemoveRange(cut, group.Count - cut);
+        }
+        var palette = new List<int[]>();
+        foreach (var group in groups)
+        {
+            long r = 0, g = 0, b = 0, n = 0;
+            foreach (int c in group) { long k = count[c]; n += k; r += k * (c >> 10); g += k * (c >> 5 & 31); b += k * (c & 31); }
+            palette.Add(new[] { (int)(r * 255 / (n * 31)), (int)(g * 255 / (n * 31)), (int)(b * 255 / (n * 31)) });
+        }
+        return palette;
+    }
+
+    private static int Index(int r, int g, int b) { return r >> 3 << 10 | g >> 3 << 5 | b >> 3; }
+
+    // Floyd-Steinberg: spreads each pixel's rounding error, which hides the limited colours.
+    private static byte[] ToPalette(int[] pixels, int width, int height, List<int[]> palette)
+    {
+        var result = new byte[pixels.Length];
+        var nearest = new int[32768];
+        Array.Fill(nearest, -1);
+        var error = new int[(width + 2) * 3];
+        for (int y = 0; y < height; y++)
+        {
+            var next = new int[error.Length];
+            var right = new int[3];
+            for (int x = 0; x < width; x++)
+            {
+                int p = pixels[y * width + x], at = (x + 1) * 3;
+                var want = new int[3];
+                for (int c = 0; c < 3; c++) want[c] = Math.Clamp((p >> (16 - 8 * c) & 255) + (error[at + c] + right[c]) / 16, 0, 255);
+                int key = Index(want[0], want[1], want[2]);
+                if (nearest[key] < 0)
+                {
+                    int bestDistance = int.MaxValue;
+                    for (int i = 0; i < palette.Count; i++)
+                    {
+                        int dr = want[0] - palette[i][0], dg = want[1] - palette[i][1], db = want[2] - palette[i][2];
+                        int distance = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+                        if (distance < bestDistance) { bestDistance = distance; nearest[key] = i; }
+                    }
+                }
+                int chosen = nearest[key];
+                result[y * width + x] = (byte)chosen;
+                for (int c = 0; c < 3; c++)
+                {
+                    int e = want[c] - palette[chosen][c];
+                    right[c] = e * 7;
+                    next[at - 3 + c] += e * 3;
+                    next[at + c] += e * 5;
+                    next[at + 3 + c] += e;
+                }
+            }
+            error = next;
+        }
+        return result;
+    }
+
+    private static string Write(byte[] image, int width, int height, List<int[]> palette)
+    {
+        var text = new StringBuilder("\x1bP0;1;q\"1;1;" + width + ";" + height);
+        for (int i = 0; i < palette.Count; i++)
+            text.Append('#').Append(i).Append(";2;").Append((palette[i][0] * 100 + 127) / 255).Append(';')
+                .Append((palette[i][1] * 100 + 127) / 255).Append(';').Append((palette[i][2] * 100 + 127) / 255);
+        for (int top = 0; top < height; top += 6)
+        {
+            // One row of characters holds six rows of pixels, and is written once per colour.
+            var bands = new SortedDictionary<int, byte[]>();
+            for (int y = top; y < Math.Min(top + 6, height); y++)
+                for (int x = 0; x < width; x++)
+                {
+                    int colour = image[y * width + x];
+                    byte[] band;
+                    if (!bands.TryGetValue(colour, out band)) bands[colour] = band = new byte[width];
+                    band[x] |= (byte)(1 << y - top);
+                }
+            foreach (var band in bands)
+            {
+                text.Append('#').Append(band.Key);
+                for (int x = 0; x < width;)
+                {
+                    int run = 1;
+                    while (x + run < width && band.Value[x + run] == band.Value[x]) run++;
+                    char c = (char)(63 + band.Value[x]);
+                    if (x + run < width || c != '?')   // empty space at the end needs no writing
+                    {
+                        if (run > 3) text.Append('!').Append(run).Append(c); else text.Append(c, run);
+                    }
+                    x += run;
+                }
+                text.Append('$');
+            }
+            text.Append('-');
+        }
+        return text.Append("\x1b\\").ToString();
+    }
+}
+
+// Loads the posters around the cursor of one fzf menu in the background. Each finished poster
+// goes into that item's preview file, and fzf is told to show the file again.
+public sealed class JfPosterLoader : IDisposable
+{
+    private static readonly ConcurrentDictionary<string, string> Done = new ConcurrentDictionary<string, string>();
+    private static readonly int[] Order = { 0, 1, 2, 3, -1, 4, 5, 6, -2, 7, 8 };
+    private readonly CancellationTokenSource stop = new CancellationTokenSource();
+    private readonly List<Task> loads = new List<Task>();
+    private readonly HttpClient client;
+    private readonly string folder;
+    private readonly string[] urls;
+    private readonly bool[] asked;
+    private readonly int line;
+    private readonly Task watcher;
+    private int current, busy;
+
+    // line: the line in the preview text that takes the poster, which is drawn above it.
+    public JfPosterLoader(HttpClient client, string folder, string[] urls, int line, int first)
+    {
+        this.client = client;
+        this.folder = folder;
+        this.urls = urls;
+        this.line = line;
+        asked = new bool[urls.Length];
+        current = first;
+        foreach (int offset in Order)
+        {
+            string sixel;
+            int i = first + offset;
+            if (!Wanted(i) || !Done.TryGetValue(urls[i], out sixel)) continue;
+            asked[i] = true;
+            Put(i, sixel);
+        }
+        watcher = Task.Run(Watch);
+    }
+
+    private bool Wanted(int i) { return i >= 0 && i < urls.Length && !asked[i] && !string.IsNullOrEmpty(urls[i]); }
+
+    private async Task Watch()
+    {
+        try
+        {
+            while (true)
+            {
+                current = GetCurrent();
+                foreach (int offset in Order)
+                {
+                    int i = current + offset;
+                    if (!Wanted(i) || offset != 0 && Volatile.Read(ref busy) >= 4) continue;
+                    asked[i] = true;
+                    Interlocked.Increment(ref busy);
+                    loads.Add(Task.Run(() => Load(i)));
+                }
+                await Task.Delay(30, stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task Load(int i)
+    {
+        try
+        {
+            string sixel;
+            if (!Done.TryGetValue(urls[i], out sixel))
+            {
+                using (var limit = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+                {
+                    limit.CancelAfter(15000);
+                    sixel = JfSixel.Encode(await client.GetByteArrayAsync(urls[i], limit.Token).ConfigureAwait(false));
+                }
+                if (Done.Count >= 200) Done.Clear();
+                Done[urls[i]] = sixel;
+            }
+            stop.Token.ThrowIfCancellationRequested();
+            Put(i, sixel);
+            if (i == GetCurrent()) Refresh();
+        }
+        catch (Exception) { }   // no poster, then: the text is already there
+        finally { Interlocked.Decrement(ref busy); }
+    }
+
+    // The preview command writes the row it shows to the file 'now'.
+    private int GetCurrent()
+    {
+        string path = Path.Combine(folder, "now");
+        for (int i = 0; i < 10 && File.Exists(path); i++)
+        {
+            int row;
+            try { if (int.TryParse(File.ReadAllText(path), out row)) return row; }
+            catch (IOException) { }
+            Thread.Sleep(5);
+        }
+        return current;
+    }
+
+    // fzf passes images on to the terminal, but on Windows it thinks every image fills the
+    // whole preview, and hides the text. Starting with ESC _G, an empty Kitty image, avoids
+    // that: fzf passes the sequence on without looking inside, and terminals drop the empty
+    // part. The cursor goes up first, because the lines above were just cleared for the poster.
+    private void Put(int i, string sixel)
+    {
+        string path = Path.Combine(folder, i + ".txt");
+        var lines = File.ReadAllText(path).Split('\n');
+        lines[line] = "\x1b_G\x1b[" + line + "A" + sixel + " ";
+        File.WriteAllText(path + ".new", string.Join("\n", lines));
+        for (int tries = 0; ; tries++)
+        {
+            try { File.Move(path + ".new", path, true); return; }
+            catch (Exception e) when (tries < 20 && (e is IOException || e is UnauthorizedAccessException)) { Thread.Sleep(10); }
+        }
+    }
+
+    private void Refresh()
+    {
+        using (var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+        {
+            socket.SendTimeout = socket.ReceiveTimeout = 2000;
+            socket.Connect(new UnixDomainSocketEndPoint(Path.Combine(folder, "fzf.sock")));
+            socket.Send(Encoding.ASCII.GetBytes("POST / HTTP/1.1\r\nContent-Length: 15\r\n\r\nrefresh-preview"));
+            socket.Receive(new byte[256]);
+        }
+    }
+
+    public void Dispose()
+    {
+        stop.Cancel();
+        try { if (watcher.Wait(2000)) Task.WaitAll(loads.ToArray(), 2000); }
+        catch (AggregateException) { }
+    }
+}
+'@
+}
+
+function Get-JfTerminalInfo {
+    <#
+    .SYNOPSIS
+        Asks the terminal whether it can show sixel images, and for the size of a character.
+    .DESCRIPTION
+        Terminals answer as if the reply was typed: ESC [6;<height>;<width>t for the size, and
+        ESC [?<features>c, where feature 4 is sixel. Practically every terminal sends the second.
+    #>
+    $info = [pscustomobject]@{ Sixel = $false; CellWidth = 10; CellHeight = 20 }
+    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return $info }
+    $esc = [char]27
+    $Host.UI.Write("$esc[16t$esc[c")
+    $reply = ''
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($clock.ElapsedMilliseconds -lt 400 -and $reply -notmatch '\[\?[\d;]+c') {
+        if ([Console]::KeyAvailable) { $reply += [Console]::ReadKey($true).KeyChar }
+        else { Start-Sleep -Milliseconds 5 }
+    }
+    ConvertFrom-JfTerminalReply $reply
+}
+
+function ConvertFrom-JfTerminalReply {
+    <#
+    .SYNOPSIS
+        Reads the terminal's answer to Get-JfTerminalInfo.
+    #>
+    param([AllowEmptyString()][string]$Reply)
+    $info = [pscustomobject]@{ Sixel = $Reply -match '\[\?[\d;]*;4[;c]'; CellWidth = 10; CellHeight = 20 }
+    if ($Reply -match '\[6;(\d{1,3});(\d{1,3})t' -and [int]$Matches[1] -gt 0 -and [int]$Matches[2] -gt 0) {
+        $info.CellHeight = [int]$Matches[1]
+        $info.CellWidth = [int]$Matches[2]
+    }
+    $info
+}
+
+function Initialize-JfPoster {
+    <#
+    .SYNOPSIS
+        Finds out, once per run, whether posters can be shown, and starts compiling their code.
+    #>
+    $script:Jf.Poster = @{ Terminal = $null; Shell = $null; Compiling = $null; Type = $null; Client = $null }
+    # fzf 0.66 can listen on a socket file. Such a file's path may only be about 100 characters.
+    if ($script:Jf.FzfVersion -lt [version]'0.66' -or [System.IO.Path]::GetTempPath().Length -gt 55) { return }
+    $terminal = Get-JfTerminalInfo
+    if (-not $terminal.Sixel) { return }
+    $script:Jf.Poster.Terminal = $terminal
+    # In the background, because it takes a few tenths of a second.
+    $shell = [powershell]::Create().AddScript('param($Source) Add-Type -TypeDefinition $Source -PassThru').AddArgument((Get-JfPosterSource))
+    $script:Jf.Poster.Shell = $shell
+    $script:Jf.Poster.Compiling = $shell.BeginInvoke()
+}
+
+function Test-JfPoster {
+    <#
+    .SYNOPSIS
+        Tells whether posters are turned on and possible, waiting for the code to compile.
+    #>
+    if (-not $script:Jf.Config.ShowPosters) { return $false }
+    if ($null -eq $script:Jf.Poster) { Initialize-JfPoster }
+    $poster = $script:Jf.Poster
+    if ($poster.Compiling) {
+        try {
+            $poster.Type = @($poster.Shell.EndInvoke($poster.Compiling)) | Where-Object { $_.Name -eq 'JfPosterLoader' }
+            $poster.Client = Get-JfHttpClient
+        }
+        catch { Show-JfTrace "Posters are off: $($_.Exception.Message)" }
+        finally {
+            $poster.Shell.Dispose()
+            $poster.Compiling = $null
+        }
+    }
+    [bool]$poster.Type
+}
+
+function Get-JfWindowSize {
+    <#
+    .SYNOPSIS
+        Returns the size of the terminal window in characters.
+    #>
+    [pscustomobject]@{ Width = [Console]::WindowWidth; Height = [Console]::WindowHeight }
+}
+
+function Get-JfPosterLayout {
+    <#
+    .SYNOPSIS
+        Decides how large images are in the preview pane. Returns nothing if there is no room.
+    .DESCRIPTION
+        Poster: upright, with the title and facts beside it. Still: wide, with all text below.
+        fzf only tells the preview command how large the pane is, which is too late here, so
+        this repeats its arithmetic: a height of 80%, a pane of 45%, borders and padding.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('Poster', 'Still')][string]$Kind)
+    if (-not (Test-JfPoster)) { return }
+    $window = Get-JfWindowSize
+    $paneWidth = [int][math]::Floor(($window.Width - 5) * 0.45) - 4
+    $paneHeight = [int][math]::Floor(($window.Height - 1) * 0.8) - 4
+    if ($paneWidth -lt 38 -or $paneHeight -lt 13) { return }
+
+    $cell = $script:Jf.Poster.Terminal
+    if ($Kind -eq 'Poster') {
+        $ratio = 2 / 3
+        $rows = [math]::Min($paneHeight - 5, 24)   # leaves room for some of the overview
+        $most = [math]::Floor($paneWidth * 0.45)
+    }
+    else {
+        $ratio = 16 / 9
+        $rows = [math]::Min([math]::Floor($paneHeight / 2), 14)
+        $most = $paneWidth
+    }
+    $columns = [math]::Ceiling($rows * $cell.CellHeight * $ratio / $cell.CellWidth)
+    if ($columns -gt $most) {
+        $columns = $most
+        $rows = [math]::Ceiling($columns * $cell.CellWidth / $ratio / $cell.CellHeight)
+    }
+    [pscustomobject]@{
+        Kind      = $Kind
+        Rows      = [int]$rows
+        Columns   = [int]$columns
+        TextWidth = [int]($paneWidth - $columns - 2)
+        MaxWidth  = [int]($columns * $cell.CellWidth)
+        MaxHeight = [int]($rows * $cell.CellHeight)
+    }
+}
+
+function Get-JfPosterUrl {
+    <#
+    .SYNOPSIS
+        Returns the address of an item's image in the right size, or '' if it has none.
+    .DESCRIPTION
+        An episode's own image is a scene from it. That suits a list of episodes, but in mixed
+        lists the poster of the series is easier to recognize.
+    #>
+    param([Parameter(Mandatory)][object]$Item, [Parameter(Mandatory)][object]$Layout)
+    $own = @{ Id = Get-JfProp $Item 'Id'; Tag = Get-JfProp $Item 'ImageTags.Primary' }
+    $series = @{ Id = Get-JfProp $Item 'SeriesId'; Tag = Get-JfProp $Item 'SeriesPrimaryImageTag' }
+    $choices = @(
+        if ($Layout.Kind -eq 'Still') { $own }
+        elseif ((Get-JfProp $Item 'Type') -eq 'Episode') { $series; $own }
+        else { $own; $series }
+    )
+    foreach ($choice in $choices) {
+        if (-not $choice.Id -or -not $choice.Tag) { continue }
+        return Get-JfUrl -BaseUrl $script:Jf.ServerUrl -Path "/Items/$($choice.Id)/Images/Primary" -Query @{
+            maxWidth = $Layout.MaxWidth; maxHeight = $Layout.MaxHeight; format = 'Png'; tag = $choice.Tag
+        }
+    }
+    ''
+}
+
+function Get-JfTextWidth {
+    <#
+    .SYNOPSIS
+        Returns how many columns a text takes: Japanese characters and emoji take two.
+    #>
+    param([AllowEmptyString()][string]$Text)
+    try { $Host.UI.RawUI.LengthInBufferCells($Text) }
+    catch { $Text.Length }   # hosts without a console
+}
+
+function Split-JfText {
+    <#
+    .SYNOPSIS
+        Wraps a line at spaces, so that no part is wider than -Width columns.
+    #>
+    param([AllowEmptyString()][string]$Text, [Parameter(Mandatory)][int]$Width)
+    $line = ''
+    foreach ($word in $Text.Split(' ')) {
+        $longer = if ($line) { "$line $word" } else { $word }
+        if ((Get-JfTextWidth $longer) -le $Width) {
+            $line = $longer
+            continue
+        }
+        if ($line) { $line }
+        while ((Get-JfTextWidth $word) -gt $Width) {
+            $take = [math]::Min($word.Length, $Width)
+            while ($take -gt 1 -and (Get-JfTextWidth $word.Substring(0, $take)) -gt $Width) { $take-- }
+            if ($take -gt 1 -and [char]::IsHighSurrogate($word[$take - 1])) { $take-- }
+            $word.Substring(0, $take)
+            $word = $word.Substring($take)
+        }
+        $line = $word
+    }
+    $line
+}
+
+function Format-JfPosterText {
+    <#
+    .SYNOPSIS
+        Rearranges a preview text around the space for an image.
+    .DESCRIPTION
+        Line number Rows is left blank: JfPosterLoader puts the image there, and it is drawn on
+        the lines above. Those lines do not scroll (see Get-JfFzfArgument).
+    #>
+    param([AllowEmptyString()][string]$Text, [Parameter(Mandatory)][object]$Layout)
+    if ($Layout.Kind -eq 'Still') { return ("`n" * $Layout.Rows) + " `n" + $Text }
+    $header, $overview = $Text -split "`n`n", 2
+    $margin = ' ' * ($Layout.Columns + 2)
+    $lines = @(
+        foreach ($line in $header.Split("`n")) {
+            $null = $line -match '^((?:\e\[[\d;]*m)*)(.*?)((?:\e\[[\d;]*m)*)$'
+            $start, $middle, $end = $Matches[1], $Matches[2], $Matches[3]
+            foreach ($part in @(Split-JfText -Text $middle -Width $Layout.TextWidth)) { "$margin$start$part$end" }
+        }
+    ) | Select-Object -First $Layout.Rows
+    $lines = @($lines) + @('') * ($Layout.Rows - @($lines).Count)
+    ($lines + ' ' + $overview) -join "`n"
+}
+
+function Open-JfPosterLoader {
+    <#
+    .SYNOPSIS
+        Starts loading the images of one menu. Dispose the result when the menu closes.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Folder,
+        [Parameter(Mandatory)][AllowEmptyString()][string[]]$Url,
+        [Parameter(Mandatory)][object]$Layout,
+        [int]$First
+    )
+    $type = $script:Jf.Poster.Type
+    $type::new($script:Jf.Poster.Client, $Folder, $Url, $Layout.Rows, $First)
+}
+
+#endregion
+
 #region Picker (fzf, or numbered lists without it) -----------------------------------------
 
 function Initialize-JfPicker {
@@ -1686,6 +2260,7 @@ function Initialize-JfPicker {
     $script:Jf.FzfVersion = $null
     if ($script:Jf.FzfPath) {
         $script:Jf.FzfVersion = Get-JfFzfVersion -Path $script:Jf.FzfPath
+        if ($script:Jf.Config.ShowPosters) { Initialize-JfPoster }
         return
     }
     Show-JfWarning 'fzf was not found, so jf uses numbered lists. For the full experience, install it with:'
@@ -1703,6 +2278,8 @@ function Get-JfFzfArgument {
         The command must not contain quotes, because fzf escapes them in a way cmd cannot read.
         So fzf runs inside the preview folder (no path to quote), and the file name uses {n},
         the row's input index, which fzf inserts without quotes, unlike {1}.
+        With -PosterRows, the lines with the image do not scroll, the preview command also notes
+        which row it shows, and fzf listens for the message that a poster has arrived.
     #>
     param(
         [string]$Prompt,
@@ -1710,6 +2287,7 @@ function Get-JfFzfArgument {
         [switch]$Multi,
         [AllowNull()][string[]]$Expect,
         [switch]$Preview,
+        [int]$PosterRows = 0,
         [int]$StartIndex = 0,
         [switch]$NoSort,
         [switch]$Small,
@@ -1728,10 +2306,17 @@ function Get-JfFzfArgument {
     if ($StartIndex -gt 0 -and $Version -ge [version]'0.36') { "--bind=load:pos($($StartIndex + 1))" }
     if ($Preview) {
         $wrap = if ($Version -ge [version]'0.73') { 'wrap-word' } else { 'wrap' }
-        if ($IsWindows) { '--with-shell=cmd /s /c', '--preview=type {n}.txt' }
-        else { '--with-shell=sh -c', '--preview=cat {n}.txt' }
+        $fixed = ''
+        $note = ''
+        if ($PosterRows -gt 0) {
+            $fixed = ",noinfo,~$($PosterRows + 1)"
+            $note = if ($IsWindows) { '>now echo {n}&' } else { 'echo {n} >now; ' }
+            '--listen=fzf.sock'
+        }
+        if ($IsWindows) { '--with-shell=cmd /s /c', "--preview=$($note)type {n}.txt" }
+        else { '--with-shell=sh -c', "--preview=$($note)cat {n}.txt" }
         # Beside the list, or below it when that would leave the preview under 40 columns.
-        "--preview-window=right,45%,$wrap,<40(down,45%,$wrap)"
+        "--preview-window=right,45%,$wrap$fixed,<40(down,45%,$wrap)"
         '--bind=?:toggle-preview'
     }
     foreach ($extra in $script:Jf.Config.FzfExtraArgs) { $extra }
@@ -1793,11 +2378,19 @@ function Save-JfPreview {
     <#
     .SYNOPSIS
         Writes each item's preview text to '<index>.txt' in a new temp folder; returns the folder.
+        Items with an image in -Url leave room for it.
     #>
-    param([Parameter(Mandatory)][object[]]$Items, [Parameter(Mandatory)][scriptblock]$Preview)
+    param(
+        [Parameter(Mandatory)][object[]]$Items,
+        [Parameter(Mandatory)][scriptblock]$Preview,
+        [AllowNull()][object]$Layout,
+        [AllowNull()][AllowEmptyString()][string[]]$Url
+    )
     $dir = New-JfTempFolder
     for ($i = 0; $i -lt $Items.Count; $i++) {
-        [System.IO.File]::WriteAllText([System.IO.Path]::Combine($dir, "$i.txt"), (& $Preview $Items[$i]))
+        $text = & $Preview $Items[$i]
+        if ($Layout -and $Url[$i]) { $text = Format-JfPosterText -Text $text -Layout $Layout }
+        [System.IO.File]::WriteAllText([System.IO.Path]::Combine($dir, "$i.txt"), $text)
     }
     $dir
 }
@@ -1819,6 +2412,8 @@ function Select-JfItem {
         [switch]$Multi,
         [AllowNull()][string[]]$Expect,
         [AllowNull()][scriptblock]$Preview,
+        # The kind of image in the preview, where the terminal can show images.
+        [ValidateSet('', 'Poster', 'Still')][string]$Image = '',
         [int]$StartIndex = 0,
         [switch]$NoSort,
         # Only as tall as its contents, for short questions.
@@ -1830,16 +2425,25 @@ function Select-JfItem {
     }
     $lines = for ($i = 0; $i -lt $Items.Count; $i++) { "$i`t$(& $Label $Items[$i])" }
     $previewDir = ''
+    $layout = $null
+    $loader = $null
     try {
         # --with-shell (fzf 0.51) is needed to know which shell runs the preview command.
         if ($Preview -and $script:Jf.FzfVersion -ge [version]'0.51') {
-            $previewDir = Save-JfPreview -Items $Items -Preview $Preview
+            $urls = @()
+            if ($Image) { $layout = Get-JfPosterLayout -Kind $Image }
+            if ($layout) { $urls = @(foreach ($item in $Items) { Get-JfPosterUrl -Item $item -Layout $layout }) }
+            if (-not (@($urls) -ne '')) { $layout = $null }
+            $previewDir = Save-JfPreview -Items $Items -Preview $Preview -Layout $layout -Url $urls
+            if ($layout) { $loader = Open-JfPosterLoader -Folder $previewDir -Url $urls -Layout $layout -First $StartIndex }
         }
         $fzfArgs = @(Get-JfFzfArgument -Prompt $Prompt -Header $Header -Multi:$Multi -Expect $Expect `
-                -Preview:([bool]$previewDir) -StartIndex $StartIndex -NoSort:$NoSort -Small:$Small -Version $script:Jf.FzfVersion)
+                -Preview:([bool]$previewDir) -PosterRows ([int](Get-JfProp $layout 'Rows' -Default 0)) `
+                -StartIndex $StartIndex -NoSort:$NoSort -Small:$Small -Version $script:Jf.FzfVersion)
         $result = Invoke-JfFzf -Line $lines -Argument $fzfArgs -Folder $previewDir
     }
     finally {
+        if ($loader) { $loader.Dispose() }
         if ($previewDir) { Remove-Item -LiteralPath $previewDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
     if ($result.ExitCode -in 1, 130) { return $null }
@@ -1959,6 +2563,15 @@ function Get-JfLibrary {
     $views | Where-Object { (Get-JfProp $_ 'CollectionType' -Default 'mixed') -notin $hidden }
 }
 
+function Get-JfImageQuery {
+    <#
+    .SYNOPSIS
+        The part of an item query that asks for poster information, only when posters are on.
+    #>
+    if (-not $script:Jf.Config.ShowPosters) { return @{ enableImages = $false } }
+    @{ enableImages = $true; enableImageTypes = 'Primary'; imageTypeLimit = 1 }
+}
+
 function Get-JfItemQuery {
     <#
     .SYNOPSIS
@@ -1970,9 +2583,8 @@ function Get-JfItemQuery {
         includeItemTypes    = 'Series', 'Movie'
         recursive           = $true
         collapseBoxSetItems = $false
-        enableImages        = $false
         fields              = 'Overview', 'Genres', 'ChildCount', 'RecursiveItemCount'
-    }
+    } + (Get-JfImageQuery)
 }
 
 function Get-JfSearchResult {
@@ -2041,12 +2653,8 @@ function Get-JfSeason {
         on, or always with -All.
     #>
     param([Parameter(Mandatory)][string]$SeriesId, [switch]$All)
-    $seasons = @((Invoke-JfApi -Path "/Shows/$SeriesId/Seasons" -Query @{
-                userId       = $script:Jf.UserId
-                isMissing    = $false
-                enableImages = $false
-                fields       = 'Overview', 'ChildCount', 'RecursiveItemCount'
-            }).Items)
+    $query = @{ userId = $script:Jf.UserId; isMissing = $false; fields = 'Overview', 'ChildCount', 'RecursiveItemCount' }
+    $seasons = @((Invoke-JfApi -Path "/Shows/$SeriesId/Seasons" -Query ($query + (Get-JfImageQuery))).Items)
     if (-not $All -and -not $script:Jf.Config.ShowSpecials) {
         $seasons = @($seasons | Where-Object { (Get-JfProp $_ 'IndexNumber' -Default -1) -ne 0 })
     }
@@ -2059,13 +2667,8 @@ function Get-JfEpisode {
         Returns the episodes of one season, or of the whole series in order without -SeasonId.
     #>
     param([Parameter(Mandatory)][string]$SeriesId, [AllowEmptyString()][string]$SeasonId)
-    $episodes = @((Invoke-JfApi -Path "/Shows/$SeriesId/Episodes" -Query @{
-                userId       = $script:Jf.UserId
-                seasonId     = $SeasonId
-                isMissing    = $false
-                enableImages = $false
-                fields       = 'Overview'
-            }).Items)
+    $query = @{ userId = $script:Jf.UserId; seasonId = $SeasonId; isMissing = $false; fields = 'Overview' }
+    $episodes = @((Invoke-JfApi -Path "/Shows/$SeriesId/Episodes" -Query ($query + (Get-JfImageQuery))).Items)
     if ($SeasonId) { return $episodes }
     ConvertTo-JfEpisodeOrder $episodes
 }
@@ -2100,7 +2703,7 @@ function Get-JfFeed {
         Returns one of the home lists: Continue (watching), NextUp or Latest (recently added).
     #>
     param([Parameter(Mandatory)][ValidateSet('Continue', 'NextUp', 'Latest')][string]$Kind)
-    $query = @{ userId = $script:Jf.UserId; limit = 30; enableImages = $false; fields = 'Overview', 'Genres', 'RecursiveItemCount' }
+    $query = @{ userId = $script:Jf.UserId; limit = 30; fields = 'Overview', 'Genres', 'RecursiveItemCount' } + (Get-JfImageQuery)
     if ($Kind -eq 'NextUp') { return @((Invoke-JfApi -Path '/Shows/NextUp' -Query $query).Items) }
     if ($Kind -eq 'Continue') {
         $query.mediaTypes = 'Video'
@@ -3458,6 +4061,7 @@ function Get-JfSettingList {
     [pscustomobject]@{ Key = 'AutoplayCountdownSeconds'; Text = 'Autoplay countdown'; Kind = 'Number'; Help = 'Seconds before the next episode starts (0 to 60).' }
     [pscustomobject]@{ Key = 'SyncIntervalSeconds'; Text = 'Save progress every'; Kind = 'Number'; Help = 'Seconds between progress reports to Jellyfin (1 to 60).' }
     [pscustomobject]@{ Key = 'ShowSpecials'; Text = 'Show Specials'; Kind = 'Switch'; Help = '' }
+    [pscustomobject]@{ Key = 'ShowPosters'; Text = 'Show posters'; Kind = 'Switch'; Help = '' }
     [pscustomobject]@{ Key = 'AsciiOnly'; Text = 'Plain ASCII symbols'; Kind = 'Switch'; Help = '' }
     [pscustomobject]@{ Key = 'DownloadDir'; Text = 'Download folder'; Kind = 'Text'; Help = 'Folder for downloads. ~ is your home folder.' }
     [pscustomobject]@{ Key = 'MpvPath'; Text = 'mpv program'; Kind = 'File'; Help = 'Full path of mpv, only needed when jf does not find it by itself.' }
@@ -3891,7 +4495,7 @@ function Show-JfFeedScreen {
     for ($i = 0; $i -lt $Screen.Items.Count; $i++) { if ($Screen.Items[$i].Id -eq (Get-JfProp $Screen 'LastId')) { $index = $i } }
     $verb = if ($Screen.Kind -eq 'Latest') { 'enter open' } else { Get-JfPlayHint }
     $pick = Select-JfItem -Items $Screen.Items -Label { param($item) Format-JfItemLabel $item -WithSeries } -Prompt $title `
-        -Header (Get-JfKeyHint $verb, '? preview') -Preview { param($item) Get-JfPreviewText $item } -StartIndex $index -NoSort
+        -Header (Get-JfKeyHint $verb, '? preview') -Preview { param($item) Get-JfPreviewText $item } -Image Poster -StartIndex $index -NoSort
     if (-not $pick) { return $null }
     $Screen.Index = $pick.Index
     $Screen.LastId = $pick.Items[0].Id
@@ -3947,7 +4551,7 @@ function Show-JfItemScreen {
     param([Parameter(Mandatory)][hashtable]$Screen)
     $pick = Select-JfItem -Items $Screen.Items -Label { param($item) Format-JfItemLabel $item } -Prompt $Screen.Title `
         -Header (Get-JfKeyHint 'enter open', 'ctrl-w watched', 'ctrl-d download', '? preview') -Expect 'ctrl-w', 'ctrl-d' `
-        -Preview { param($item) Get-JfPreviewText $item } -StartIndex $Screen.Index
+        -Preview { param($item) Get-JfPreviewText $item } -Image Poster -StartIndex $Screen.Index
     if (-not $pick) { return $null }
     $Screen.Index = $pick.Index
     $item = $pick.Items[0]
@@ -3977,7 +4581,7 @@ function Show-JfSeasonScreen {
     param([Parameter(Mandatory)][hashtable]$Screen)
     $pick = Select-JfItem -Items $Screen.Items -Label { param($season) Format-JfItemLabel $season } `
         -Prompt (Get-JfItemTitle $Screen.Series) -Header (Get-JfKeyHint 'enter open', '? preview') `
-        -Preview { param($season) Get-JfPreviewText $season } -StartIndex $Screen.Index -NoSort
+        -Preview { param($season) Get-JfPreviewText $season } -Image Poster -StartIndex $Screen.Index -NoSort
     if (-not $pick) { return $null }
     $Screen.Index = $pick.Index
     $season = $pick.Items[0]
@@ -4009,7 +4613,7 @@ function Show-JfEpisodeScreen {
     $episodeWidth = Get-JfEpisodeWidth $Screen.Items
     $pick = Select-JfItem -Items $Screen.Items -Label { param($episode) Format-JfItemLabel $episode -EpisodeWidth $episodeWidth } `
         -Prompt $title -Header (Get-JfKeyHint (Get-JfPlayHint), 'tab select', 'ctrl-r from start', 'ctrl-w watched', 'ctrl-d download', '? preview') `
-        -Multi -Expect 'ctrl-r', 'ctrl-w', 'ctrl-d' -Preview { param($episode) Get-JfPreviewText $episode } -StartIndex $Screen.Index -NoSort
+        -Multi -Expect 'ctrl-r', 'ctrl-w', 'ctrl-d' -Preview { param($episode) Get-JfPreviewText $episode } -Image Still -StartIndex $Screen.Index -NoSort
     if (-not $pick) { return $null }
     $Screen.Index = $pick.Index
     if ($pick.Key -eq 'ctrl-w') {

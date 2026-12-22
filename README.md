@@ -15,20 +15,38 @@ jf -c                     # continue watching
 
 - **PowerShell 7.4 or newer** (`pwsh`). Windows PowerShell 5.1 cannot run it.
 - **mpv**, which plays the video.
-- **fzf**, for the menus. Without it, `jf` falls back to numbered lists. fzf 0.51 or newer is needed for the preview pane.
+- **fzf**, for the menus. Without it, `jf` falls back to numbered lists. fzf 0.51 or newer is needed for the preview pane, and 0.66 for posters.
 - **Jellyfin 10.9 or newer.**
 
 It is developed and tested on Windows 11. The code has branches for Linux and macOS, but they have not been tested on a real machine.
 
 ## Install
 
-1. See what you already have. Anything this prints does not need installing again:
+Get the whole folder, open a terminal in it, and run:
 
-   ```powershell
-   Get-Command pwsh, mpv, fzf -ErrorAction SilentlyContinue | Select-Object Name, Source
-   ```
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
 
-2. Install only what is missing, with [Scoop](https://scoop.sh):
+This works in any shell, also before PowerShell 7 is installed. It:
+
+- looks for PowerShell 7, mpv and fzf, including copies that are not on PATH (Scoop, winget, Chocolatey, Program Files), and offers to install **only what is missing**. It uses Scoop if you have it, otherwise winget, and asks before each one.
+- creates a small launcher, `jf.cmd`, in `%USERPROFILE%\.local\bin`, and adds that folder to your PATH if needed. After that, `jf` works in every folder, in PowerShell and in Command Prompt.
+- adds `jf` to your PowerShell 7 profile, so `Tab` completes its options there.
+
+`-ExecutionPolicy Bypass` only applies to that one command. To run `jf` itself, Windows must allow your own scripts; the installer tests this and tells you what to do if it does not.
+
+**Moved the folder?** Run the same command again in the new place.
+
+**To remove it,** run this. Your settings, downloads, mpv and fzf stay:
+
+```powershell
+.\install.ps1 -Uninstall
+```
+
+### By hand (also for Linux and macOS)
+
+1. Install PowerShell 7, mpv and fzf, for example with [Scoop](https://scoop.sh):
 
    ```powershell
    scoop install pwsh fzf
@@ -44,25 +62,16 @@ It is developed and tested on Windows 11. The code has branches for Linux and ma
    winget install --id shinchiro.mpv --exact
    ```
 
-   `jf` also finds copies that are not on PATH (Scoop, winget, Chocolatey, Program Files). `jf -Login` shows which ones it uses.
+2. Put `jf.ps1` in a folder. Then add that folder to your PATH, or add this line to your profile (`notepad $PROFILE`):
 
-3. Put `jf.ps1` in a folder, then do one of these:
-   - add that folder to your PATH, or
-   - add this line to your profile (`notepad $PROFILE`):
+   ```powershell
+   Set-Alias jf "C:\path\to\jf.ps1"
+   ```
 
-     ```powershell
-     Set-Alias jf "C:\path\to\jf.ps1"
-     ```
-
-4. If you downloaded the file with a browser, unblock it:
+3. On Windows, if you downloaded the file with a browser, unblock it. The execution policy must be `RemoteSigned` or looser:
 
    ```powershell
    Unblock-File .\jf.ps1
-   ```
-
-   The execution policy must be `RemoteSigned` or looser for your user:
-
-   ```powershell
    Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
    ```
 
@@ -143,6 +152,7 @@ Change these under **Settings** in the main menu, or edit the config file:
 | `AutoplayCountdownSeconds` | `5` | Length of that countdown |
 | `SyncIntervalSeconds` | `10` | How often progress is saved |
 | `ShowSpecials` | `true` | Show Specials |
+| `ShowPosters` | `true` | Show posters in the preview, see [Posters](#posters) |
 | `AsciiOnly` | `false` | Use plain symbols, for fonts without ✓ ▶ · |
 | `DownloadDir` | `"~/Videos/jf-cli"` | Where downloads go |
 | `MpvPath` | `""` | Path of mpv; empty means find it automatically |
@@ -160,6 +170,17 @@ These environment variables override the config and are never saved to it:
 | `JF_SERVER` | Server URL |
 | `JF_TOKEN` | A user's access token (not a server API key) |
 | `JF_CONFIG` | Full path of another config file |
+
+## Posters
+
+The preview pane shows the poster of a movie, series or season, and a scene from each episode in an episode list. They load in the background, so you can keep moving through the list.
+
+This needs a terminal that can show images (sixel). `jf` asks the terminal, and shows only text if it cannot:
+
+- **Windows:** the Terminal app, version 1.22 or newer.
+- **Elsewhere:** for example WezTerm, foot or iTerm2 (not tested).
+
+The window must be at least about 100 characters wide and 23 lines high. To turn posters off, use "Show posters" in Settings.
 
 ## Playback
 
@@ -185,13 +206,15 @@ Files are saved like this:
 
 | Problem | What to do |
 |---|---|
+| `jf` is not recognized | Run `install.ps1`, then open a new terminal tab. |
 | "cannot be run because it contained a #requires statement" | You are in Windows PowerShell 5.1. Start `pwsh`. |
-| "running scripts is disabled on this system" | See step 4 of [Install](#install). |
+| "running scripts is disabled on this system" | See step 3 of [By hand](#by-hand-also-for-linux-and-macos). |
 | "mpv was not found" | Install mpv, or set `MpvPath`. |
 | "TLS certificate check failed" | For a self-signed certificate, add `-Insecure`. Anyone between you and the server could then read your traffic, so only do this on a network you trust. |
 | "Your session is no longer valid (401)" | Run `jf -Login`. |
 | "Your account may not download from this server" | An administrator can allow it: Dashboard > Users > your user > "Allow media downloads". |
 | "The server did not offer a converted stream" | Your account may not be allowed to transcode. Play without `-Quality`. |
+| No posters | Make the window larger, and see [Posters](#posters) for the terminals and fzf version that work. |
 | Symbols show as boxes | Use a font with those symbols, or turn on "Plain ASCII symbols" in Settings. |
 | Progress does not reach other devices | Check that you did not use `-NoSync`, then run with `-Trace` and look for failed calls to `/Sessions/Playing`. |
 | Anything else | Run the same command with `-Trace`. It shows each API call and where mpv's log is. Tokens are removed from both. |
@@ -209,6 +232,6 @@ They use no real server. For checks against your own, see [tests/manual-checklis
 
 ## Not included
 
-Music, live TV, photos and books, SyncPlay, being controlled from other Jellyfin apps, switching between several users, and thumbnails in the terminal.
+Music, live TV, photos and books, SyncPlay, being controlled from other Jellyfin apps, and switching between several users.
 
 The easiest to add would be **several users**: the config would need one saved token per user and a menu to choose from. **Music** would be next, because mpv and progress reporting already work the same way for audio. SyncPlay and remote control would be the hardest, since they need a permanent connection to the server.
